@@ -10,7 +10,26 @@ import os.path
 from tarfile import TarFile
 import subprocess
 
-MIRROR = 'https://packages.macports.org'
+# Tried in order; packages are signature-checked, so any mirror will do
+MIRRORS = [
+	'https://packages.macports.org',
+	'https://mirror.fcix.net/macports/packages',
+	'https://mirrors.mit.edu/macports/packages',
+	'https://nue.de.packages.macports.org',
+	'https://ftp.fau.de/macports/packages',
+]
+
+def open_listing(pkg_name):
+	"""Returns (base url, listing html) from the first mirror that answers"""
+	last_error = None
+	for mirror in MIRRORS:
+		url = f'{mirror}/{pkg_name}'
+		try:
+			return url, urlopen(url, timeout=60).read().decode('utf-8')
+		except Exception as e:
+			print(f'    [!] {mirror}: {e}')
+			last_error = e
+	raise last_error
 
 # FIXME: Inline macports key
 # FIXME: Move packages to archive directory to track used vs unused
@@ -40,8 +59,7 @@ class LibInstaller:
 			os.makedirs(self._pkgs_path)
 
 	def get_latest_pkg_filename_url(self, pkg_name):
-		pkg_base_url = f'{MIRROR}/{pkg_name}'
-		pkg_list = urlopen(pkg_base_url).read().decode('utf-8')
+		pkg_base_url, pkg_list = open_listing(pkg_name)
 		pkgs = re.findall(pkg_name + r'[\w\.\-\_\+]*?\.(?:any_any|darwin_any|' + self._darwin_target + r')\.(?:noarch|' + self._arch + r')\.tbz2', pkg_list)
 		if len(pkgs) < 1:
 			print(f'    [*] [ERROR] Unable to find version of {pkg_name} compatible with {self._darwin_target}.{self._arch}')
