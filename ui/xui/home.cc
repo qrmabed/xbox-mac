@@ -961,6 +961,13 @@ void HomeScreen::Draw()
         }
     }
 
+    // Test aid: XBOX_TEST_EJECT=<seconds> takes the disc out at that time
+    static const char *test_eject = getenv("XBOX_TEST_EJECT");
+    if (test_eject && now >= atof(test_eject)) {
+        test_eject = nullptr;
+        ActionEjectDisc();
+    }
+
     if (!m_pending_path.empty()) {
         std::string path;
         path.swap(m_pending_path);
