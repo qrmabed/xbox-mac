@@ -26,6 +26,10 @@ extern "C" {
 
 const char *xemu_get_os_info(void);
 
+// How hot the machine says it is: 0 nominal, 1 fair, 2 serious (being slowed
+// down), 3 critical. -1 where the system does not tell.
+int xemu_get_thermal_state(void);
+
 #ifdef CONFIG_CPUID_H
 #include <cpuid.h>
 #endif

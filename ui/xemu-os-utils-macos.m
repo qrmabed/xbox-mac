@@ -25,3 +25,8 @@ const char *xemu_get_os_info(void)
 {
 	return [[[NSProcessInfo processInfo] operatingSystemVersionString] UTF8String];
 }
+
+int xemu_get_thermal_state(void)
+{
+	return (int)[[NSProcessInfo processInfo] thermalState];
+}

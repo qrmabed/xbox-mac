@@ -62,6 +62,13 @@ protected:
     float m_gear_hover = 0;
     std::string m_pending_path;
 
+    // Play log: what was played and how well it ran
+    double m_perf_last = 0;
+    double m_perf_sample_next = 0;
+    double m_game_t0 = 0;
+    unsigned int m_fps_sum = 0, m_fps_n = 0, m_fps_min = 0, m_fps_max = 0;
+    int m_ui_frames = 0;
+
     Game m_launch;
     std::vector<Game> m_games;
     std::map<std::string, Art> m_art;
@@ -74,6 +81,7 @@ protected:
     void Remember(const Game &game);
     void EnterHome();
     void FinishLaunch();
+    void LogPerformance(bool playing);
 
     void RequestArt(uint32_t title_id);
     Art *GetArt(uint32_t title_id, const char *kind);

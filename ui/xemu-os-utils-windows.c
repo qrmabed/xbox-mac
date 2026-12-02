@@ -59,3 +59,8 @@ const char *xemu_get_os_info(void)
 
     return buffer;
 }
+
+int xemu_get_thermal_state(void)
+{
+    return -1;
+}

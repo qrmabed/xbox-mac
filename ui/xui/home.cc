@@ -31,6 +31,8 @@
 #include "welcome.hh"
 #include "xemu-hud.h"
 #include "../xemu-notifications.h"
+#include "../xemu-os-utils.h"
+#include "xemu-version.h"
 
 #include <algorithm>
 #include <atomic>
@@ -59,6 +61,18 @@ static const ImU32 kWhite = IM_COL32(255, 255, 255, 255);
 static std::atomic<int> s_art_generation{ 0 };
 
 // ---------------------------------------------------------------- helpers
+
+// One line in the play log (stderr; the Mac app keeps it in a file)
+static void G_GNUC_PRINTF(1, 2) Log(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    fputs("[xbox] ", stderr);
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    fflush(stderr);
+    va_end(ap);
+}
 
 static ImU32 Fade(ImU32 col, float alpha)
 {
@@ -488,6 +502,42 @@ void HomeScreen::Init()
     m_initialized = true;
     curl_global_init(CURL_GLOBAL_DEFAULT);
     LoadLibrary();
+    Log("start version=%s commit=%.7s scale=%dx vsync=%d games=%d",
+        xemu_version, xemu_commit, nv2a_get_surface_scale_factor(),
+        (int)g_config.display.window.vsync, (int)m_games.size());
+}
+
+// Every 10 seconds of play: how fast the game is drawing and how hot the
+// machine is. This is what tells a smooth game from a struggling one.
+void HomeScreen::LogPerformance(bool playing)
+{
+    double now = ImGui::GetTime();
+    if (!playing) {
+        m_perf_last = now;
+        m_ui_frames = 0;
+        m_fps_sum = m_fps_n = m_fps_min = m_fps_max = 0;
+        return;
+    }
+    m_ui_frames++;
+    if (now >= m_perf_sample_next) {
+        m_perf_sample_next = now + 1;
+        unsigned int fps = g_nv2a_stats.increment_fps;
+        m_fps_sum += fps;
+        m_fps_min = m_fps_n ? ImMin(m_fps_min, fps) : fps;
+        m_fps_max = ImMax(m_fps_max, fps);
+        m_fps_n++;
+    }
+    if (now - m_perf_last >= 10 && m_fps_n) {
+        Log("perf t=%d fps=%.1f min=%u max=%u screen_fps=%.1f scale=%dx "
+            "heat=%d running=%d",
+            (int)(now - m_game_t0), (double)m_fps_sum / m_fps_n, m_fps_min,
+            m_fps_max, m_ui_frames / (now - m_perf_last),
+            nv2a_get_surface_scale_factor(), xemu_get_thermal_state(),
+            (int)runstate_is_running());
+        m_perf_last = now;
+        m_ui_frames = 0;
+        m_fps_sum = m_fps_n = m_fps_min = m_fps_max = 0;
+    }
 }
 
 void HomeScreen::HandleEvent(const SDL_Event *event)
@@ -529,6 +579,7 @@ void HomeScreen::Play(const char *path)
                 name + " is not an Xbox game disc image" :
                 name + " could not be opened";
         xemu_queue_error_message(msg.c_str());
+        Log("rejected file=\"%s\"", name.c_str());
         return;
     }
 
@@ -553,10 +604,20 @@ void HomeScreen::FinishLaunch()
     xemu_load_disc_at(m_launch.path.c_str(), m_launch.offset, &err);
     if (err) {
         xemu_queue_error_message(error_get_pretty(err));
+        Log("load failed title=\"%s\": %s", m_launch.title.c_str(),
+            error_get_pretty(err));
         error_free(err);
         EnterHome();
         return;
     }
+
+    Log("play title=\"%s\" id=%08x file=\"%s\" offset=0x%" PRIx64
+        " cover=%d disc=%d",
+        m_launch.title.c_str(), m_launch.title_id,
+        std::filesystem::path(m_launch.path).filename().string().c_str(),
+        m_launch.offset, (int)FileExists(ArtPath(m_launch.title_id, "front")),
+        (int)FileExists(ArtPath(m_launch.title_id, "disc")));
+    m_game_t0 = ImGui::GetTime();
 
     Remember(m_launch);
     const char *games_dir = g_config.general.games_dir;
@@ -585,6 +646,7 @@ void HomeScreen::EnterHome()
 {
     m_state = State::Home;
     m_state_t0 = ImGui::GetTime();
+    Log("home");
     for (auto &g : m_games) {
         g.missing = !FileExists(g.path);
         g.hover = 0;
@@ -1000,6 +1062,9 @@ void HomeScreen::Draw()
         }
         break;
     }
+
+    LogPerformance(disc_in && (m_state == State::Hidden ||
+                               m_state == State::Revealing));
 
     ImDrawList *dl = ImGui::GetBackgroundDrawList();
     switch (m_state) {
