@@ -19,6 +19,9 @@ What is changed here (December 2026):
 - Settings live in their own folder ("Xbox"), apart from a normal xemu.
 - `.github/workflows/xbox-mac.yml` builds the Mac app (Apple Silicon).
 
-No BIOS, hard disk image or game is part of this repository.
+The finished Mac app is all-in-one: the Xbox boot files (BIOS) and hard disk
+are inside it, so there is nothing to set up. They are added when the app is
+put together on my own computer (`make-xbox-app`); this repository holds only
+the program's source code, which is why they are not stored here.
 
 Licensed like xemu: GPL version 2 (see `COPYING` and `LICENSE`).
