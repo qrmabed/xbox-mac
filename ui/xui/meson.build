@@ -3,6 +3,7 @@ xemu_ss.add(files(
   'animation.cc',
   'compat.cc',
   'debug.cc',
+  'disc-info.cc',
   'font-manager.cc',
   'gl-helpers.cc',
   'input-manager.cc',
@@ -23,7 +24,7 @@ xemu_ss.add(files(
   'widgets.cc',
 ))
 
-xemu_ss.add([curl, files('github-issue.cc')])
+xemu_ss.add([curl, files('github-issue.cc', 'home.cc')])
 
 if host_os == 'windows'
   xemu_ss.add(files('update.cc', 'win32-dxgi-present.cc'))

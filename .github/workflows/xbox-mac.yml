@@ -1,0 +1,46 @@
+name: Xbox for Mac
+
+# Builds the Mac app (Apple Silicon). Start it by hand from the Actions tab,
+# or push to the xbox branch.
+on:
+  push:
+    branches: [xbox]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build (macOS, Apple Silicon)
+    runs-on: macos-15
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+    steps:
+    - name: Get the source
+      uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Install build tools
+      run: |
+        brew install coreutils dylibbundler
+        pip install pyyaml requests
+    - name: Compile
+      run: ./build.sh -a arm64 -Db_lto=true -Db_lto_mode=thin
+    - name: Package
+      run: |
+        cd dist
+        zip -r -y ../xbox-macos-arm64.zip xemu.app LICENSE.txt
+    - name: Keep the build log if it failed
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: build-log
+        path: |
+          build.log
+          build/meson-logs/meson-log.txt
+    - name: Upload the app
+      uses: actions/upload-artifact@v4
+      with:
+        name: xbox-macos-arm64
+        path: xbox-macos-arm64.zip
+        compression-level: 0

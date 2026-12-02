@@ -3073,8 +3073,9 @@ void qemu_init(int argc, char **argv)
         }
     }
 
-    const char *dvd_path = g_config.sys.files.dvd_path;
-    // Allow overriding the dvd path from command line
+    // Always start with an empty drive (the home screen is where a game is
+    // picked), unless a disc is given on the command line
+    const char *dvd_path = "";
     for (int i = 1; i < argc; i++) {
         if (argv[i] && strcmp(argv[i], "-dvd_path") == 0) {
             argv[i] = NULL;
@@ -3085,6 +3086,8 @@ void qemu_init(int argc, char **argv)
             break;
         }
     }
+
+    xemu_settings_set_string(&g_config.sys.files.dvd_path, dvd_path);
 
     // Always populate DVD drive. If disc path is the empty string, drive is
     // connected but no media present.

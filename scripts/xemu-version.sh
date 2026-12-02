@@ -20,7 +20,8 @@ XEMU_VERSION=$( \
   fi)
 
 if [[ "${XEMU_VERSION}" == "" ]]; then
-  XEMU_VERSION="0.0.0"
+  # This tree is xemu 0.8.139 plus the home screen
+  XEMU_VERSION="0.8.139"
 fi
 
 get_version_field() {

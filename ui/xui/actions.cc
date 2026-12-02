@@ -23,6 +23,7 @@
 #include "../xemu-snapshots.h"
 #include "../xemu-notifications.h"
 #include "snapshot-manager.hh"
+#include "home.hh"
 #include <filesystem>
 
 void ActionEjectDisc(void)
@@ -52,19 +53,7 @@ void ActionLoadDisc(void)
 
 void ActionLoadDiscFile(const char *file_path)
 {
-    Error *err = NULL;
-    xemu_load_disc(file_path, &err);
-
-    if (err) {
-        xemu_queue_error_message(error_get_pretty(err));
-        error_free(err);
-    } else {
-        const char *games_dir = g_config.general.games_dir;
-        if (!games_dir || !games_dir[0]) {
-            std::string dir = std::filesystem::path(file_path).parent_path().string();
-            xemu_settings_set_string(&g_config.general.games_dir, dir.c_str());
-        }
-    }
+    g_home.Play(file_path);
 }
 
 void ActionTogglePause(void)

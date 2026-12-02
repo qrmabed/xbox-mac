@@ -50,6 +50,7 @@
 #include "welcome.hh"
 #include "menubar.hh"
 #include "compat.hh"
+#include "home.hh"
 #if defined(_WIN32)
 #include "update.hh"
 #endif
@@ -174,6 +175,7 @@ void xemu_hud_process_sdl_events(SDL_Event *event)
     }
 
     ImGui_ImplSDL3_ProcessEvent(event);
+    g_home.HandleEvent(event);
 }
 
 void xemu_hud_should_capture_kbd_mouse(int *kbd, int *mouse)
@@ -203,7 +205,7 @@ void xemu_hud_update(void)
         g_last_scale = g_viewport_mgr.m_scale;
     }
 
-    if (!first_boot_window.is_open) {
+    if (!first_boot_window.is_open && !g_home.CoversFramebuffer()) {
         int ww, wh;
         SDL_GetWindowSizeInPixels(xemu_get_window(), &ww, &wh);
         RenderFramebuffer(g_tex, ww, wh, g_flip_req);
@@ -226,7 +228,10 @@ void xemu_hud_update(void)
     }
 #endif
 
-    if (g_config.display.ui.show_menubar && !first_boot_window.is_open) {
+    g_home.Draw();
+
+    if (g_config.display.ui.show_menubar && !first_boot_window.is_open &&
+        !g_home.IsHome()) {
         // Auto-hide main menu after 5s of inactivity
         static uint32_t last_check = 0;
         float alpha = 1.0;
@@ -293,7 +298,8 @@ void xemu_hud_update(void)
                    (ImGui::IsMouseClicked(ImGuiMouseButton_Right) &&
                     !ImGui::IsAnyItemFocused() && !ImGui::IsAnyItemHovered())) {
             g_scene_mgr.PushScene(g_popup_menu);
-        } else if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+        } else if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
+                   !g_home.IsHome()) {
             xemu_toggle_fullscreen();
         }
 

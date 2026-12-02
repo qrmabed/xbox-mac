@@ -5,7 +5,7 @@ general:
   updates:
     check:
       type: bool
-      default: true
+      default: false
   screenshot_dir: string
   games_dir: string
   skip_boot_anim: bool
@@ -236,7 +236,7 @@ display:
   quality:
     surface_scale:
       type: integer
-      default: 1
+      default: 2
   filtering:
     type: enum
     values: [linear, nearest]
@@ -247,7 +247,7 @@ display:
     startup_size:
       type: enum
       values: [last_used, 640x480, 720x480, 1280x720, 1280x800, 1280x960, 1920x1080, 2560x1440, 2560x1600, 2560x1920, 3840x2160]
-      default: 1280x960
+      default: 1280x800
     last_width:
       type: integer
       default: 640
@@ -260,7 +260,7 @@ display:
   ui:
     show_menubar:
       type: bool
-      default: true
+      default: false
     show_notifications:
       type: bool
       default: true

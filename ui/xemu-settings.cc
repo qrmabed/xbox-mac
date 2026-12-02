@@ -82,7 +82,7 @@ const char *xemu_settings_get_base_path(void)
         assert(base != NULL);
         base_path = g_strdup(base);
     } else {
-        char *base = SDL_GetPrefPath("xemu", "xemu");
+        char *base = SDL_GetPrefPath(NULL, "Xbox");
         assert(base != NULL);
         base_path = g_strdup(base);
         SDL_free(base);

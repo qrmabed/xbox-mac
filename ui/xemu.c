@@ -36,6 +36,7 @@
 #include "qapi/error.h"
 #include "qapi/qapi-commands-block.h"
 #include "qobject/qdict.h"
+#include "qobject/qjson.h"
 #include "ui/console.h"
 #include "ui/input.h"
 #include "ui/kbd-state.h"
@@ -1034,11 +1035,7 @@ static void display_very_early_init(DisplayOptions *o)
         SDL_GL_CONTEXT_PROFILE_CORE);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
 
-    char *title = g_strdup_printf("xemu | v%s"
-#ifdef XEMU_DEBUG_BUILD
-                                  " Debug"
-#endif
-                                  , xemu_version);
+    char *title = g_strdup("Xbox");
 
     // Decide window size
     int min_window_width = 640;
@@ -1322,7 +1319,7 @@ static void setup_nvidia_profile(void)
 
 static void init_sdl_app_metadata(void)
 {
-    SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING, "xemu");
+    SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING, "Xbox");
     SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_VERSION_STRING,
                                xemu_version);
     SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_IDENTIFIER_STRING,
@@ -1460,6 +1457,45 @@ void xemu_load_disc(const char *path, Error **errp)
 
     qmp_blockdev_change_medium("ide0-cd1", NULL, path, "raw", false, false,
                                false, 0, &error);
+    if (error) {
+        error_propagate(errp, error);
+    } else {
+        xemu_settings_set_string(&g_config.sys.files.dvd_path, path);
+    }
+
+    xbox_smc_update_tray_state();
+}
+
+/*
+ * Load a disc image whose game partition does not start at the beginning of
+ * the file (a full copy of a retail disc keeps a video partition in front).
+ */
+void xemu_load_disc_at(const char *path, uint64_t offset, Error **errp)
+{
+    if (offset == 0) {
+        xemu_load_disc(path, errp);
+        return;
+    }
+
+    Error *error = NULL;
+
+    xbox_smc_eject_button();
+    xemu_settings_set_string(&g_config.sys.files.dvd_path, "");
+
+    QDict *file = qdict_new();
+    qdict_put_str(file, "driver", "file");
+    qdict_put_str(file, "filename", path);
+    QDict *opts = qdict_new();
+    qdict_put_int(opts, "offset", offset);
+    qdict_put(opts, "file", file);
+    GString *json = qobject_to_json(QOBJECT(opts));
+    char *filename = g_strdup_printf("json:%s", json->str);
+    g_string_free(json, true);
+    qobject_unref(opts);
+
+    qmp_blockdev_change_medium("ide0-cd1", NULL, filename, "raw", false, false,
+                               false, 0, &error);
+    g_free(filename);
     if (error) {
         error_propagate(errp, error);
     } else {
