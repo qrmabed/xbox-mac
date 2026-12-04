@@ -24,7 +24,96 @@
 #include "data/font_awesome_6_1_1_solid.min.otf.h"
 #include "data/abxy.ttf.h"
 
+#include <cstring>
+#include <glib.h>
+#include <string>
+
 FontManager g_font_mgr;
+
+// A plain TrueType font that ImGui's rasterizer can read (no CFF outlines,
+// no collection). Gives the font's line height per em, so a size can be asked
+// for the way the Mac (and Qt) mean it: the em, not ascent-to-descent.
+static bool ReadableTrueType(const unsigned char *d, size_t n,
+                             float *height_per_em)
+{
+    auto u16 = [&](size_t o) -> uint32_t {
+        return o + 2 <= n ? (uint32_t)(d[o] << 8 | d[o + 1]) : 0;
+    };
+    auto u32 = [&](size_t o) -> uint32_t { return u16(o) << 16 | u16(o + 2); };
+    uint32_t version = u32(0);
+    if (version != 0x00010000 && version != 0x74727565 /* 'true' */) {
+        return false;
+    }
+    size_t head = 0, hhea = 0;
+    int needed = 0;
+    for (uint32_t i = 0, count = u16(4); i < count; i++) {
+        size_t rec = 12 + 16 * (size_t)i;
+        size_t off = u32(rec + 8);
+        if (rec + 16 > n || off >= n) {
+            return false;
+        }
+        const char *tag = (const char *)d + rec;
+        if (!memcmp(tag, "head", 4)) {
+            head = off;
+        } else if (!memcmp(tag, "hhea", 4)) {
+            hhea = off;
+        } else if (!memcmp(tag, "glyf", 4) || !memcmp(tag, "loca", 4) ||
+                   !memcmp(tag, "cmap", 4) || !memcmp(tag, "hmtx", 4)) {
+            needed++;
+        }
+    }
+    uint32_t upem = head ? u16(head + 18) : 0;
+    if (needed != 4 || !hhea || !upem) {
+        return false;
+    }
+    int ascent = (int16_t)u16(hhea + 4), descent = (int16_t)u16(hhea + 6);
+    *height_per_em = (float)(ascent - descent) / (float)upem;
+    return *height_per_em > 0.5f && *height_per_em < 3.0f;
+}
+
+// The home screen's type, as in the family's other apps: the Mac's own system
+// font (SF Pro) when it can be read, else the Roboto that comes with xemu.
+static void AddHomeFonts(ImFont **out, float scale, float pixel_density)
+{
+    static std::string system_font;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        const char *path = getenv("XBOX_HOME_FONT"); // test aid
+#ifdef __APPLE__
+        if (!path) {
+            path = "/System/Library/Fonts/SFNS.ttf";
+        }
+#endif
+        gchar *data = nullptr;
+        gsize len = 0;
+        float ratio;
+        if (path && g_file_get_contents(path, &data, &len, nullptr) &&
+            ReadableTrueType((const unsigned char *)data, len, &ratio)) {
+            system_font.assign(data, len);
+        }
+        g_free(data);
+    }
+
+    const void *data = Roboto_Medium_data;
+    size_t size = Roboto_Medium_size;
+    if (!system_font.empty()) {
+        data = system_font.data();
+        size = system_font.size();
+    }
+    float ratio = 1.17f;
+    ReadableTrueType((const unsigned char *)data, size, &ratio);
+
+    static const ImWchar ranges[] = { 0x0020, 0x00FF, 0x2010, 0x2027, 0 };
+    static const float px[4] = { 13, 16, 30, 34 };
+    for (int i = 0; i < 4; i++) {
+        ImFontConfig config;
+        config.FontDataOwnedByAtlas = false;
+        config.RasterizerDensity = pixel_density;
+        out[i] = ImGui::GetIO().Fonts->AddFontFromMemoryTTF(
+            (void *)data, (int)size, px[i] * ratio * scale, &config, ranges);
+    }
+}
 
 FontManager::FontManager()
 {
@@ -98,6 +187,8 @@ void FontManager::Rebuild()
         config.SizePixels = 13.0f * scale;
         m_fixed_width_font = io.Fonts->AddFontDefault(&config);
     }
+
+    AddHomeFonts(m_home_font, scale, pixel_density);
 
     ImGui_ImplOpenGL3_DestroyFontsTexture();
     ImGui_ImplOpenGL3_CreateFontsTexture();

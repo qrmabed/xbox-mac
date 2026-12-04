@@ -1087,7 +1087,10 @@ static void display_very_early_init(DisplayOptions *o)
 
     const SDL_DisplayMode *disp_mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(m_window));
     if (disp_mode && (disp_mode->w < window_width || disp_mode->h < window_height)) {
-        SDL_SetWindowSize(m_window, min_window_width, min_window_height);
+        // Too big for this screen: open at 1280 x 720 (or the smallest size), centred
+        bool fits = disp_mode->w >= 1280 && disp_mode->h >= 720;
+        SDL_SetWindowSize(m_window, fits ? 1280 : min_window_width,
+                          fits ? 720 : min_window_height);
         SDL_SetWindowPosition(m_window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
     }
 

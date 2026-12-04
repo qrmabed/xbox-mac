@@ -47,15 +47,26 @@ using json = nlohmann::json;
 HomeScreen g_home;
 
 static constexpr char kAppName[] = "Xbox";
-static constexpr float kLaunchTime = 2.7f; // Box + disc on screen
-static constexpr float kLaunchOut = 0.5f; // ...of which, the fade to black
-static constexpr float kRevealTime = 0.7f; // Black fades away over the game
-static constexpr size_t kMaxGames = 24;
+static constexpr size_t kMaxGames = 24; // kept in library.json
+static constexpr size_t kMaxTiles = 12; // shown under PLAYED RECENTLY
 static constexpr char kArtBaseUrl[] =
     "https://raw.githubusercontent.com/xemu-project/xdb/master/titles/";
 
-static const ImU32 kAccent = IM_COL32(150, 235, 50, 255);
+// ---- the look: common/DESIGN.md (Xbox row) and common/qt-home/KonsoleHome.cpp
+static const ImU32 kInk = IM_COL32(0x09, 0x0E, 0x0A, 255);
+static const ImU32 kPanel = IM_COL32(0x12, 0x1A, 0x13, 255);
+static const ImU32 kAccent = IM_COL32(0x96, 0xEB, 0x32, 255);
+static const ImU32 kAccent2 = IM_COL32(0x4F, 0xA8, 0x2A, 255);
+static const ImU32 kText = IM_COL32(0xF2, 0xF4, 0xF7, 255);
+static const ImU32 kDim = IM_COL32(0x8A, 0x8F, 0x9C, 255);
+static const ImU32 kAlert = IM_COL32(0xFF, 0x5A, 0x5F, 255);
 static const ImU32 kWhite = IM_COL32(255, 255, 255, 255);
+static constexpr char kHint[] = ".iso (.xiso / full disc)";
+
+static constexpr float kLaunchTime = 1.4f; // the game starts this long after a drop
+static constexpr float kRevealTime = 0.3f; // the ink lifts off the game
+
+enum { kFont13, kFont16, kFont30, kFont34 }; // g_font_mgr.m_home_font
 
 // Bumped by the download thread whenever new artwork lands on disk
 static std::atomic<int> s_art_generation{ 0 };
@@ -81,28 +92,18 @@ static ImU32 Fade(ImU32 col, float alpha)
     return (col & ~IM_COL32_A_MASK) | ((ImU32)(a + 0.5f) << IM_COL32_A_SHIFT);
 }
 
-static float EaseOutCubic(float t)
+static float EaseOutBack(float t)
 {
-    float u = 1 - ImClamp(t, 0.0f, 1.0f);
-    return 1 - u * u * u;
-}
-
-static float EaseInCubic(float t)
-{
+    const float c1 = 1.70158f, c3 = c1 + 1;
     t = ImClamp(t, 0.0f, 1.0f);
-    return t * t * t;
+    return 1 + c3 * powf(t - 1, 3) + c1 * powf(t - 1, 2);
 }
 
-static float EaseInOut(float t)
+// Moves v toward target at a steady pace: the whole way in `seconds`
+static float Toward(float v, float target, float seconds)
 {
-    t = ImClamp(t, 0.0f, 1.0f);
-    return t * t * (3 - 2 * t);
-}
-
-static float Approach(float v, float target, float speed = 12)
-{
-    float k = ImMin(1.0f, ImGui::GetIO().DeltaTime * speed);
-    return v + (target - v) * k;
+    float step = ImGui::GetIO().DeltaTime / seconds;
+    return v < target ? ImMin(target, v + step) : ImMax(target, v - step);
 }
 
 static bool FileExists(const std::string &path)
@@ -121,169 +122,186 @@ static std::string ArtPath(uint32_t title_id, const char *kind)
            string_format("%08x_%s.jpg", title_id, kind);
 }
 
-// A soft round glow: opaque-ish in the middle, nothing at the rim
-static void RadialGlow(ImDrawList *dl, ImVec2 c, float radius, ImU32 inner)
+// ---- text: sizes and weights as in the other apps (bold = drawn twice,
+// a hair apart, since the system font comes in one weight here)
+
+static ImFont *HomeFont(int which)
 {
-    const int n = 48;
-    const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
-    const ImU32 outer = inner & ~IM_COL32_A_MASK;
-    dl->PrimReserve(n * 3, n + 1);
-    unsigned int base = dl->_VtxCurrentIdx;
-    dl->PrimWriteVtx(c, uv, inner);
-    for (int i = 0; i < n; i++) {
-        float a = (float)i / n * 2 * IM_PI;
-        dl->PrimWriteVtx(ImVec2(c.x + cosf(a) * radius, c.y + sinf(a) * radius),
-                         uv, outer);
-    }
-    for (int i = 0; i < n; i++) {
-        dl->PrimWriteIdx((ImDrawIdx)base);
-        dl->PrimWriteIdx((ImDrawIdx)(base + 1 + i));
-        dl->PrimWriteIdx((ImDrawIdx)(base + 1 + (i + 1) % n));
-    }
+    ImFont *f = g_font_mgr.m_home_font[which];
+    return f ? f : g_font_mgr.m_default_font;
 }
 
-// A picture of a disc, cut to a circle and turned by `rot` radians
-static void DiscImage(ImDrawList *dl, GLuint tex, int tw, int th, ImVec2 c,
-                      float radius, float rot, float alpha)
+static float Snap(float v)
 {
-    const int n = 72;
-    float m = (float)ImMin(tw, th);
-    float ru = 0.494f * m / tw, rv = 0.494f * m / th;
-    ImU32 col = Fade(kWhite, alpha);
-    dl->PushTextureID((ImTextureID)(intptr_t)tex);
-    dl->PrimReserve(n * 3, n + 1);
-    unsigned int base = dl->_VtxCurrentIdx;
-    dl->PrimWriteVtx(c, ImVec2(0.5f, 0.5f), col);
-    for (int i = 0; i < n; i++) {
-        float a = (float)i / n * 2 * IM_PI;
-        dl->PrimWriteVtx(
-            ImVec2(c.x + cosf(a) * radius, c.y + sinf(a) * radius),
-            ImVec2(0.5f + cosf(a - rot) * ru, 0.5f + sinf(a - rot) * rv), col);
-    }
-    for (int i = 0; i < n; i++) {
-        dl->PrimWriteIdx((ImDrawIdx)base);
-        dl->PrimWriteIdx((ImDrawIdx)(base + 1 + i));
-        dl->PrimWriteIdx((ImDrawIdx)(base + 1 + (i + 1) % n));
-    }
-    dl->PopTextureID();
-    dl->AddCircle(c, radius, Fade(IM_COL32(255, 255, 255, 70), alpha), n,
-                  ImMax(1.0f, radius * 0.008f));
-    dl->AddCircleFilled(c, radius * 0.125f, Fade(IM_COL32(6, 8, 6, 255), alpha),
-                        32);
-    dl->AddCircle(c, radius * 0.125f, Fade(IM_COL32(255, 255, 255, 60), alpha),
-                  32, ImMax(1.0f, radius * 0.008f));
+    float d = g_viewport_mgr.m_pixel_density;
+    return floorf(v * d + 0.5f) / d;
 }
 
-// A drawn disc, for when there is no picture of one
-static void DiscIcon(ImDrawList *dl, ImVec2 c, float r, ImU32 col, float rot)
+static ImVec2 TextSize(int which, const char *text, const char *end = nullptr)
 {
-    float th = ImMax(1.5f, r * 0.075f);
-    dl->AddCircle(c, r, col, 64, th);
-    dl->AddCircle(c, r * 0.36f, Fade(col, 0.55f), 40, th * 0.8f);
-    dl->AddCircleFilled(c, r * 0.13f, col, 24);
-    // Two glints, opposite each other, that turn with the disc
-    for (int i = 0; i < 2; i++) {
-        float a = rot + i * IM_PI;
-        dl->PathArcTo(c, r * 0.68f, a - 0.42f, a + 0.42f, 20);
-        dl->PathStroke(Fade(col, 0.5f), 0, th);
-        dl->PathArcTo(c, r * 0.52f, a - 0.30f, a + 0.30f, 16);
-        dl->PathStroke(Fade(col, 0.28f), 0, th * 0.8f);
-    }
+    ImFont *f = HomeFont(which);
+    return f->CalcTextSizeA(f->FontSize, FLT_MAX, 0, text, end);
 }
 
-static void DashedRoundedRect(ImDrawList *dl, ImVec2 a, ImVec2 b,
-                              float rounding, ImU32 col, float thickness,
-                              float dash, float gap, float phase)
+static void DrawText(ImDrawList *dl, int which, ImVec2 pos, ImU32 col,
+                     const char *text, const char *end = nullptr,
+                     float bold = 0)
 {
-    dl->PathRect(a, b, rounding);
-    std::vector<ImVec2> pts(dl->_Path.begin(), dl->_Path.end());
-    dl->PathClear();
-    if (pts.size() < 2) {
-        return;
-    }
-    pts.push_back(pts[0]);
-
-    std::vector<float> len(pts.size(), 0);
-    for (size_t i = 1; i < pts.size(); i++) {
-        ImVec2 d = pts[i] - pts[i - 1];
-        len[i] = len[i - 1] + sqrtf(d.x * d.x + d.y * d.y);
-    }
-    float total = len.back();
-    if (total <= 0) {
-        return;
-    }
-    int count = ImMax(1, (int)(total / (dash + gap) + 0.5f));
-    float period = total / count;
-    float dash_len = period * dash / (dash + gap);
-
-    auto point_at = [&](float d) {
-        d = fmodf(d, total);
-        if (d < 0) {
-            d += total;
+    ImFont *f = HomeFont(which);
+    pos = ImVec2(Snap(pos.x), Snap(pos.y));
+    dl->AddText(f, f->FontSize, pos, col, text, end);
+    // stems widen by `bold`, bars by a third of it
+    int passes = (int)ceilf(bold / 0.5f);
+    for (int k = 0; k <= passes && bold > 0; k++) {
+        for (int j = 0; j < 2; j++) {
+            if (k || j) {
+                dl->AddText(f, f->FontSize,
+                            ImVec2(pos.x + bold * k / passes,
+                                   pos.y + bold * 0.35f * j),
+                            col, text, end);
+            }
         }
-        size_t i = std::upper_bound(len.begin(), len.end(), d) - len.begin();
-        i = ImClamp(i, (size_t)1, pts.size() - 1);
-        float seg = len[i] - len[i - 1];
-        float t = seg > 0 ? (d - len[i - 1]) / seg : 0;
-        return pts[i - 1] + (pts[i] - pts[i - 1]) * t;
-    };
+    }
+}
 
-    const float step = ImMax(2.0f, thickness * 1.5f);
-    for (int k = 0; k < count; k++) {
-        float start = k * period + phase;
-        for (float d = 0; d < dash_len; d += step) {
-            dl->PathLineTo(point_at(start + d));
+// One line centred in [x, x + w], cut short with an ellipsis if too long
+static void DrawTextLine(ImDrawList *dl, int which, float x, float w, float y,
+                         ImU32 col, const std::string &text, float bold = 0)
+{
+    std::string s = text;
+    if (TextSize(which, s.c_str()).x > w) {
+        while (!s.empty() &&
+               TextSize(which, (s + "\xe2\x80\xa6").c_str()).x > w) {
+            s.pop_back();
+            while (!s.empty() && ((unsigned char)s.back() & 0xC0) == 0x80) {
+                s.pop_back(); // a whole UTF-8 character at a time
+            }
         }
-        dl->PathLineTo(point_at(start + dash_len));
-        dl->PathStroke(col, 0, thickness);
+        s += "\xe2\x80\xa6";
     }
+    float tw = TextSize(which, s.c_str()).x;
+    DrawText(dl, which, ImVec2(x + (w - tw) / 2, y), col, s.c_str(), nullptr,
+             bold);
 }
 
-static void Shadow(ImDrawList *dl, ImVec2 a, ImVec2 b, float rounding,
-                   float size, float alpha)
+// Word-wrapped within [x, x + w], each line centred; at most max_lines
+static void DrawTextWrapped(ImDrawList *dl, int which, float x, float w,
+                            float y, ImU32 col, const char *text,
+                            int max_lines, float bold = 0)
 {
-    const int n = 10;
-    for (int i = 1; i <= n; i++) {
-        float g = size * i / n;
-        ImVec2 off(0, size * 0.35f);
-        dl->AddRectFilled(a - ImVec2(g, g) + off, b + ImVec2(g, g) + off,
-                          IM_COL32(0, 0, 0, (int)(alpha * 26)), rounding + g);
-    }
-}
-
-static float TextCentered(ImDrawList *dl, ImFont *font, float size, float cx,
-                          float y, ImU32 col, const char *text)
-{
-    ImVec2 ts = font->CalcTextSizeA(size, FLT_MAX, 0, text);
-    dl->AddText(font, size, ImVec2(floorf(cx - ts.x / 2), floorf(y)), col,
-                text);
-    return ts.y;
-}
-
-// Word-wrapped, each line centred. Returns the height used.
-static float TextWrappedCentered(ImDrawList *dl, ImFont *font, float size,
-                                 float cx, float y, float wrap, ImU32 col,
-                                 const char *text, int max_lines)
-{
-    float scale = size / font->FontSize;
+    ImFont *f = HomeFont(which);
     const char *end = text + strlen(text);
     const char *line = text;
-    float used = 0;
     for (int n = 0; n < max_lines && line < end; n++) {
-        const char *brk = font->CalcWordWrapPositionA(scale, line, end, wrap);
+        const char *brk = f->CalcWordWrapPositionA(1.0f, line, end, w);
         if (brk == line) {
             brk = line + 1; // A single glyph wider than the box
         }
-        ImVec2 ts = font->CalcTextSizeA(size, FLT_MAX, 0, line, brk);
-        dl->AddText(font, size, ImVec2(floorf(cx - ts.x / 2), floorf(y + used)),
-                    col, line, brk);
-        used += size * 1.18f;
+        float tw = TextSize(which, line, brk).x;
+        DrawText(dl, which, ImVec2(x + (w - tw) / 2, y + n * f->FontSize),
+                 col, line, brk, bold);
         line = brk;
         while (line < end && (*line == ' ' || *line == '\n')) {
             line++;
         }
     }
-    return used;
+}
+
+// ---- shapes
+
+// A rounded rectangle's outline, clockwise, `seg` points per corner
+static std::vector<ImVec2> RoundRect(ImVec2 a, ImVec2 b, float r, int seg = 12)
+{
+    float w = b.x - a.x, h = b.y - a.y;
+    r = ImClamp(r, 0.0f, ImMin(w, h) / 2);
+    std::vector<ImVec2> pts;
+    pts.reserve(4 * (seg + 1));
+    const float cx[4] = { b.x - r, b.x - r, a.x + r, a.x + r };
+    const float cy[4] = { a.y + r, b.y - r, b.y - r, a.y + r };
+    for (int c = 0; c < 4; c++) {
+        float a0 = -IM_PI / 2 + c * IM_PI / 2;
+        for (int i = 0; i <= seg; i++) {
+            float an = a0 + (IM_PI / 2) * i / seg;
+            pts.push_back(ImVec2(cx[c] + r * cosf(an), cy[c] + r * sinf(an)));
+        }
+    }
+    return pts;
+}
+
+// The drop panel's dashed outline: 10 on, 8 off
+static void Dashed(ImDrawList *dl, const std::vector<ImVec2> &pts, float width,
+                   ImU32 col, float on, float off)
+{
+    float phase = 0;
+    bool drawing = true;
+    for (size_t i = 0; i < pts.size(); i++) {
+        ImVec2 a = pts[i];
+        const ImVec2 b = pts[(i + 1) % pts.size()];
+        if (drawing) {
+            dl->PathLineTo(a);
+        }
+        for (;;) {
+            ImVec2 d = b - a;
+            float len = sqrtf(d.x * d.x + d.y * d.y);
+            float left = (drawing ? on : off) - phase;
+            if (len <= left) {
+                phase += len;
+                break;
+            }
+            ImVec2 c = a + d * (left / len);
+            if (drawing) {
+                dl->PathLineTo(c);
+                dl->PathStroke(col, 0, width);
+            } else {
+                dl->PathLineTo(c);
+            }
+            drawing = !drawing;
+            phase = 0;
+            a = c;
+        }
+    }
+    if (drawing) {
+        dl->PathLineTo(pts[0]);
+        dl->PathStroke(col, 0, width);
+    }
+    dl->PathClear();
+}
+
+// A band between the rounded box grown by o1 and by o2, coloured c1 -> c2
+// (the launch glow is a few of these)
+static void Band(ImDrawList *dl, ImVec2 a, ImVec2 b, float r, float o1,
+                 float o2, ImU32 c1, ImU32 c2)
+{
+    std::vector<ImVec2> in =
+        RoundRect(a - ImVec2(o1, o1), b + ImVec2(o1, o1), r + o1, 16);
+    std::vector<ImVec2> out =
+        RoundRect(a - ImVec2(o2, o2), b + ImVec2(o2, o2), r + o2, 16);
+    const ImVec2 uv = ImGui::GetFontTexUvWhitePixel();
+    const int n = (int)in.size();
+    dl->PrimReserve(n * 6, n * 2);
+    unsigned int base = dl->_VtxCurrentIdx;
+    for (int i = 0; i < n; i++) {
+        dl->PrimWriteVtx(in[i], uv, c1);
+        dl->PrimWriteVtx(out[i], uv, c2);
+    }
+    for (int i = 0; i < n; i++) {
+        unsigned int j = (i + 1) % n;
+        dl->PrimWriteIdx((ImDrawIdx)(base + 2 * i));
+        dl->PrimWriteIdx((ImDrawIdx)(base + 2 * j));
+        dl->PrimWriteIdx((ImDrawIdx)(base + 2 * j + 1));
+        dl->PrimWriteIdx((ImDrawIdx)(base + 2 * i));
+        dl->PrimWriteIdx((ImDrawIdx)(base + 2 * j + 1));
+        dl->PrimWriteIdx((ImDrawIdx)(base + 2 * i + 1));
+    }
+}
+
+// The Xbox glyph: a disc with its hub (KonsoleHome.cpp, Glyph::Disc)
+static void Glyph(ImDrawList *dl, ImVec2 c, float s, float alpha)
+{
+    float w = s * 0.12f;
+    dl->AddCircle(c, s / 2 - w / 2, Fade(kAccent, alpha), 64, w);
+    dl->AddCircle(c, s * 0.18f, Fade(kAccent2, alpha), 40, w * 0.7f);
+    dl->AddCircleFilled(c, s * 0.07f, Fade(kAccent, alpha), 20);
 }
 
 // ---------------------------------------------------------------- artwork
@@ -573,12 +591,21 @@ void HomeScreen::Play(const char *path)
 
     DiscInfo info;
     if (!ReadDiscInfo(path, &info)) {
-        std::string name = std::filesystem::path(path).filename().string();
-        std::string msg =
-            FileExists(path) ?
-                name + " is not an Xbox game disc image" :
-                name + " could not be opened";
-        xemu_queue_error_message(msg.c_str());
+        std::filesystem::path p(path);
+        std::string name = p.filename().string();
+        std::string ext = p.extension().string();
+        for (auto &c : ext) {
+            c = g_ascii_tolower(c);
+        }
+        if (!FileExists(path)) {
+            ShowStatus("Couldn\u2019t open \u201c" + name + "\u201d.", true);
+        } else if (ext != ".iso" && ext != ".xiso") {
+            ShowStatus("\u201c" + name + "\u201d isn\u2019t an Xbox game. "
+                       "Xbox games end in " + kHint + ".", true);
+        } else {
+            ShowStatus("Couldn\u2019t read \u201c" + name +
+                       "\u201d as an Xbox game. It may be damaged.", true);
+        }
         Log("rejected file=\"%s\"", name.c_str());
         return;
     }
@@ -594,8 +621,16 @@ void HomeScreen::Play(const char *path)
     if (runstate_is_running()) {
         vm_stop(RUN_STATE_PAUSED);
     }
+    m_status.clear();
     m_state = State::Launching;
     m_state_t0 = ImGui::GetTime();
+}
+
+void HomeScreen::ShowStatus(const std::string &text, bool error)
+{
+    m_status = text;
+    m_status_error = error;
+    m_status_t0 = ImGui::GetTime();
 }
 
 void HomeScreen::FinishLaunch()
@@ -603,7 +638,9 @@ void HomeScreen::FinishLaunch()
     Error *err = NULL;
     xemu_load_disc_at(m_launch.path.c_str(), m_launch.offset, &err);
     if (err) {
-        xemu_queue_error_message(error_get_pretty(err));
+        ShowStatus(std::string("Couldn\u2019t start ") + m_launch.title +
+                       ": " + error_get_pretty(err),
+                   true);
         Log("load failed title=\"%s\": %s", m_launch.title.c_str(),
             error_get_pretty(err));
         error_free(err);
@@ -628,16 +665,13 @@ void HomeScreen::FinishLaunch()
         xemu_settings_set_string(&g_config.general.games_dir, dir.c_str());
     }
 
-    SDL_SetWindowTitle(xemu_get_window(), m_launch.title.c_str());
+    std::string title = std::string(kAppName) + " - " + m_launch.title;
+    SDL_SetWindowTitle(xemu_get_window(), title.c_str());
     if (!runstate_is_running()) {
         vm_start();
     }
     qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
 
-    if (!xemu_is_fullscreen()) {
-        xemu_toggle_fullscreen();
-        m_entered_fullscreen = true;
-    }
     m_state = State::Revealing;
     m_state_t0 = ImGui::GetTime();
 }
@@ -653,10 +687,6 @@ void HomeScreen::EnterHome()
         RequestArt(g.title_id);
     }
     SDL_SetWindowTitle(xemu_get_window(), kAppName);
-    if (m_entered_fullscreen && xemu_is_fullscreen()) {
-        xemu_toggle_fullscreen();
-    }
-    m_entered_fullscreen = false;
 }
 
 bool HomeScreen::CoversFramebuffer()
@@ -670,246 +700,198 @@ bool HomeScreen::IsHome()
 }
 
 // ---------------------------------------------------------------- drawing
+//
+// Sizes are the other apps' points (common/DESIGN.md), times the UI scale.
 
-void HomeScreen::DrawBackground(ImDrawList *dl, float alpha)
+// The game's own art in a rounded box: near-square art fills it, box covers
+// are shown whole (centred). The glyph stands in until the art is here.
+void HomeScreen::DrawArt(ImDrawList *dl, const Game &game, ImVec2 a, ImVec2 b,
+                         float radius, float glyph, float alpha)
 {
-    ImVec2 size = ImGui::GetIO().DisplaySize;
-    float t = (float)ImGui::GetTime();
-    float m = ImMax(size.x, size.y);
-
-    ImU32 top = Fade(IM_COL32(10, 15, 11, 255), alpha);
-    ImU32 bottom = Fade(IM_COL32(3, 4, 3, 255), alpha);
-    dl->AddRectFilledMultiColor(ImVec2(0, 0), size, top, top, bottom, bottom);
-
-    RadialGlow(dl,
-               ImVec2(size.x * (0.50f + 0.07f * sinf(t * 0.13f)),
-                      size.y * (0.34f + 0.05f * cosf(t * 0.11f))),
-               m * 0.62f, Fade(IM_COL32(58, 165, 30, 50), alpha));
-    RadialGlow(dl,
-               ImVec2(size.x * (0.12f + 0.05f * cosf(t * 0.09f)),
-                      size.y * (0.95f + 0.04f * sinf(t * 0.07f))),
-               m * 0.42f, Fade(IM_COL32(20, 130, 70, 34), alpha));
-    RadialGlow(dl,
-               ImVec2(size.x * (0.92f + 0.04f * sinf(t * 0.08f)),
-                      size.y * (0.08f + 0.04f * cosf(t * 0.10f))),
-               m * 0.30f, Fade(IM_COL32(160, 235, 40, 20), alpha));
-}
-
-void HomeScreen::DrawCover(ImDrawList *dl, const Game &game, ImVec2 a,
-                           ImVec2 b, float alpha)
-{
-    float s = g_viewport_mgr.m_scale;
-    float w = b.x - a.x, h = b.y - a.y;
-    float rounding = ImMax(3.0f, w * 0.035f);
-    double now = ImGui::GetTime();
-
+    dl->AddRectFilled(a, b, Fade(kPanel, alpha), radius);
     Art *art = GetArt(game.title_id, "front");
     float fade = 0;
     if (art) {
+        // art that was already here shows at once; art that just came
+        // down from the internet fades in
+        double now = ImGui::GetTime();
         if (art->shown_at < 0) {
-            art->shown_at = now;
+            art->shown_at = art->late ? now : now - 1;
         }
         fade = ImClamp((float)(now - art->shown_at) / 0.3f, 0.0f, 1.0f);
     }
-
     if (fade < 1) {
-        // No picture (yet): a plain game case with the title on it
-        float pa = alpha * (1 - fade);
-        dl->AddRectFilled(a, b, Fade(IM_COL32(20, 28, 21, 255), pa), rounding);
-        dl->AddRectFilled(a, ImVec2(b.x, a.y + h * 0.105f),
-                          Fade(IM_COL32(118, 196, 40, 255), pa), rounding,
-                          ImDrawFlags_RoundCornersTop);
-        dl->AddRect(a, b, Fade(IM_COL32(255, 255, 255, 26), pa), rounding, 0,
-                    ImMax(1.0f, s));
-        DiscIcon(dl, ImVec2(a.x + w / 2, a.y + h * 0.42f), w * 0.22f,
-                 Fade(IM_COL32(150, 235, 50, 150), pa), 0.6f);
-        ImFont *font = g_font_mgr.m_default_font;
-        float size = ImClamp(w * 0.105f, 10 * s, 20 * s);
-        TextWrappedCentered(dl, font, size, a.x + w / 2, a.y + h * 0.68f,
-                            w * 0.86f, Fade(IM_COL32(235, 240, 235, 255), pa),
-                            game.title.c_str(), 3);
+        Glyph(dl, (a + b) * 0.5f, glyph, alpha * (1 - fade));
     }
-
-    if (art) {
-        // Fill the frame, trimming whichever side overflows
+    if (!art) {
+        return;
+    }
+    float w = b.x - a.x, h = b.y - a.y;
+    float ar = (float)art->w / ImMax(1, art->h);
+    ImTextureID tex = (ImTextureID)(intptr_t)art->tex;
+    ImU32 col = Fade(kWhite, alpha * fade);
+    if (ar > 0.85f && ar < 1.18f) {
         ImVec2 uv0(0, 0), uv1(1, 1);
-        float tex_aspect = (float)art->w / art->h, box_aspect = w / h;
-        if (tex_aspect > box_aspect) {
-            float keep = box_aspect / tex_aspect;
-            uv0.x = (1 - keep) / 2;
+        if (ar > w / h) {
+            uv0.x = (1 - (w / h) / ar) / 2;
             uv1.x = 1 - uv0.x;
         } else {
-            float keep = tex_aspect / box_aspect;
-            uv0.y = (1 - keep) / 2;
+            uv0.y = (1 - ar / (w / h)) / 2;
             uv1.y = 1 - uv0.y;
         }
-        dl->AddImageRounded((ImTextureID)(intptr_t)art->tex, a, b, uv0, uv1,
-                            Fade(kWhite, alpha * fade), rounding);
-        dl->AddRect(a, b, Fade(IM_COL32(255, 255, 255, 22), alpha * fade),
-                    rounding, 0, ImMax(1.0f, s));
+        dl->AddImageRounded(tex, a, b, uv0, uv1, col, radius);
+    } else {
+        float fw = w, fh = w / ar;
+        if (fh > h) {
+            fh = h;
+            fw = h * ar;
+        }
+        ImVec2 c = (a + b) * 0.5f;
+        dl->AddImage(tex, ImVec2(c.x - fw / 2, c.y - fh / 2),
+                     ImVec2(c.x + fw / 2, c.y + fh / 2), ImVec2(0, 0),
+                     ImVec2(1, 1), col);
     }
 }
 
-void HomeScreen::DrawHome(ImDrawList *dl, float alpha)
+// The drop panel's place: the panel, the status line and the recent tiles
+// are centred on screen as one block
+static void PanelRect(int tiles, ImVec2 *a, ImVec2 *b)
+{
+    float s = g_viewport_mgr.m_scale;
+    ImVec2 size = ImGui::GetIO().DisplaySize;
+    float w = ImMin(760 * s, size.x - 96 * s), h = 300 * s;
+    int per_row = ImMax(1, (int)((ImMin(1100 * s, size.x - 48 * s) + 24 * s) /
+                                 (156 * s)));
+    int rows = (tiles + per_row - 1) / per_row;
+    float recent = rows ? (36 + 18 + 14 + rows * (132 + 8 + 18 + 24)) * s : 0;
+    float top = ImMax(32 * s, (size.y - (h + 48 * s + recent)) / 2);
+    *a = ImVec2((size.x - w) / 2, top);
+    *b = ImVec2(a->x + w, top + h);
+}
+
+void HomeScreen::DrawHome(ImDrawList *dl)
 {
     ImGuiIO &io = ImGui::GetIO();
     float s = g_viewport_mgr.m_scale;
-    float W = io.DisplaySize.x, H = io.DisplaySize.y;
-    float t = (float)ImGui::GetTime();
-    bool has_games = !m_games.empty();
-    bool interactive = !io.WantCaptureMouse &&
+    float W = io.DisplaySize.x;
+    double now = ImGui::GetTime();
+    bool launching = m_state == State::Launching;
+    bool interactive = !launching && !io.WantCaptureMouse &&
                        !g_scene_mgr.IsDisplayingScene() &&
                        !first_boot_window.is_open;
     ImVec2 mouse = io.MousePos;
     bool clicked = interactive && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
     bool want_hand = false;
+    int tiles = (int)ImMin(m_games.size(), kMaxTiles);
 
-    // ---- drop zone
-    float zw = ImMin(W * 0.62f, 640 * s), zh = ImMin(H * 0.40f, 270 * s);
-    float zcy = has_games ? H * 0.36f : H * 0.48f;
-    bool dragging = m_drag_hover;
-    m_drag_anim = Approach(m_drag_anim, dragging ? 1 : 0, 10);
-    float grow = 8 * s * m_drag_anim;
-    ImVec2 za(W / 2 - zw / 2 - grow, zcy - zh / 2 - grow);
-    ImVec2 zb(W / 2 + zw / 2 + grow, zcy + zh / 2 + grow);
-    bool zone_hovered = interactive && mouse.x >= za.x && mouse.x < zb.x &&
-                        mouse.y >= za.y && mouse.y < zb.y;
-    m_zone_hover = Approach(m_zone_hover, zone_hovered ? 1 : 0);
-    want_hand |= zone_hovered;
+    dl->AddRectFilled(ImVec2(0, 0), io.DisplaySize, kInk);
 
-    float rounding = 24 * s;
-    if (m_drag_anim > 0.01f) {
-        RadialGlow(dl, ImVec2(W / 2, zcy), zw * 0.75f,
-                   Fade(IM_COL32(120, 235, 50, 70), alpha * m_drag_anim));
-    }
-    dl->AddRectFilled(
-        za, zb,
-        Fade(IM_COL32(130, 235, 70, 255),
-             alpha * (0.035f + 0.035f * m_zone_hover + 0.085f * m_drag_anim)),
-        rounding);
-    DashedRoundedRect(
-        dl, za, zb, rounding,
-        Fade(kAccent, alpha * (0.42f + 0.25f * m_zone_hover + 0.5f * m_drag_anim)),
-        (1.6f + 0.9f * m_drag_anim) * s, 11 * s, 9 * s,
-        t * (10 + 70 * m_drag_anim) * s);
+    // ---- the drop panel (grows to 103 % while a file is dragged over)
+    ImVec2 pa, pb;
+    PanelRect(tiles, &pa, &pb);
+    bool over_panel = interactive && mouse.x >= pa.x && mouse.x < pb.x &&
+                      mouse.y >= pa.y && mouse.y < pb.y;
+    want_hand |= over_panel;
+    m_drag_anim = Toward(m_drag_anim, m_drag_hover ? 1 : 0, 0.16f);
+    float grow = 1 + 0.03f * m_drag_anim;
+    ImVec2 pc = (pa + pb) * 0.5f, half = (pb - pa) * (0.5f * grow);
+    ImVec2 a = pc - half, b = pc + half;
+    dl->AddRectFilled(a, b, kPanel, 28 * s);
+    Dashed(dl,
+           RoundRect(a + ImVec2(6 * s, 6 * s), b - ImVec2(6 * s, 6 * s),
+                     22 * s, 16),
+           2 * s, m_drag_hover || over_panel ? kAccent : kDim, 10 * s, 8 * s);
 
-    float icon_r = 34 * s * (1 + 0.14f * m_drag_anim + 0.05f * m_zone_hover);
-    float icon_cy = zcy - zh * 0.17f;
-    DiscIcon(dl, ImVec2(W / 2, icon_cy), icon_r,
-             Fade(kAccent, alpha * (0.85f + 0.15f * m_drag_anim)),
-             t * (0.5f + 4.0f * m_drag_anim));
+    // glyph, title and hint: one centred block
+    const char *title =
+        m_drag_hover ? "Let go to play" : "Drop an Xbox game here";
+    std::string hint = std::string(kHint) + "  \xc2\xb7  or click to pick one";
+    float th = HomeFont(kFont34)->FontSize, hh = HomeFont(kFont16)->FontSize;
+    float y = pc.y - (64 * s + 18 * s + th + 8 * s + hh) / 2;
+    Glyph(dl, ImVec2(pc.x, y + 32 * s), 64 * s, 1);
+    y += (64 + 18) * s;
+    DrawTextLine(dl, kFont34, a.x + 24 * s, b.x - a.x - 48 * s, y, kText,
+                 title, 2.2f * s);
+    y += th + 8 * s;
+    DrawTextLine(dl, kFont16, a.x + 24 * s, b.x - a.x - 48 * s, y, kDim, hint);
 
-    ImFont *big = g_font_mgr.m_menu_font;
-    ImFont *small = g_font_mgr.m_default_font;
-    float ty = icon_cy + icon_r + 22 * s;
-    ty += TextCentered(dl, big, big->FontSize, W / 2, ty,
-                       Fade(IM_COL32(240, 246, 240, 255), alpha),
-                       dragging ? "Release to play" :
-                                  "Drop an Xbox game here");
-    ty += 8 * s;
-    TextCentered(dl, small, small->FontSize, W / 2, ty,
-                 Fade(IM_COL32(190, 205, 190, 150), alpha * (1 - m_drag_anim)),
-                 "A disc image (.iso)  \xc2\xb7  or click to choose one");
-
-    if (zone_hovered && clicked && !m_dialog_open) {
+    if (over_panel && clicked) {
         static const SDL_DialogFileFilter filters[] = {
-            { "Xbox disc images (*.iso, *.xiso)", "iso;xiso" },
-            { "All files", "*" }
+            { "Xbox games (*.iso, *.xiso)", "iso;xiso" },
         };
         const char *dir = g_config.general.games_dir;
-        ShowOpenFileDialog(filters, 2, dir && dir[0] ? dir : nullptr,
+        ShowOpenFileDialog(filters, 1, dir && dir[0] ? dir : nullptr,
                            [](const char *path) {
                                g_home.m_pending_path = path;
                            });
     }
 
-    // ---- recently played
-    if (has_games) {
-        float label_y = zb.y + 40 * s;
-        float cards_y = label_y + 30 * s;
-        float ch = ImClamp(H - cards_y - 64 * s, 80 * s, 236 * s);
-        float cw = ch * 0.70f, gap = 20 * s;
-        int n = ImMin((int)m_games.size(),
-                      ImMax(1, (int)((W - 80 * s + gap) / (cw + gap))));
-        float total = n * cw + (n - 1) * gap;
-        float x0 = (W - total) / 2;
-
-        dl->AddText(small, small->FontSize * 0.86f, ImVec2(x0, label_y),
-                    Fade(IM_COL32(190, 205, 190, 130), alpha),
-                    "RECENTLY PLAYED");
-
-        std::string play_path;
-        int forget = -1;
-        for (int i = 0; i < n; i++) {
-            Game &g = m_games[i];
-            ImVec2 a(x0 + i * (cw + gap), cards_y), b(a.x + cw, a.y + ch);
-            bool hovered = interactive && !dragging && mouse.x >= a.x &&
-                           mouse.x < b.x && mouse.y >= a.y && mouse.y < b.y;
-            g.hover = Approach(g.hover, hovered ? 1 : 0, 14);
-            want_hand |= hovered;
-
-            float k = 0.045f * g.hover;
-            ImVec2 grow_by(cw * k, ch * k);
-            ImVec2 ga = a - grow_by, gb = b + grow_by;
-            float card_alpha = alpha * (g.missing ? 0.35f : 1.0f);
-            Shadow(dl, ga, gb, cw * 0.035f, (8 + 10 * g.hover) * s,
-                   alpha * (0.55f + 0.45f * g.hover));
-            DrawCover(dl, g, ga, gb, card_alpha);
-            if (g.hover > 0.01f) {
-                dl->AddRect(ga, gb, Fade(kAccent, alpha * g.hover * 0.9f),
-                            ImMax(3.0f, (gb.x - ga.x) * 0.035f), 0, 2 * s);
-                std::string label = g.missing ? g.title + " (file not found)" :
-                                                g.title;
-                TextCentered(dl, small, small->FontSize,
-                             ImClamp((ga.x + gb.x) / 2, 120 * s, W - 120 * s),
-                             gb.y + 12 * s,
-                             Fade(IM_COL32(235, 242, 235, 255),
-                                  alpha * g.hover),
-                             label.c_str());
-            }
-            if (hovered && clicked) {
-                if (g.missing) {
-                    forget = i;
-                } else {
-                    play_path = g.path;
-                }
-            }
-        }
-        if (forget >= 0) {
-            xemu_queue_notification(
-                (m_games[forget].title + " was removed: its file is gone")
-                    .c_str());
-            m_games.erase(m_games.begin() + forget);
-            SaveLibrary();
-        }
-        if (!play_path.empty()) {
-            m_pending_path = play_path;
+    // ---- the status line: fades in (250 ms), and out again after 6 s
+    if (!m_status.empty()) {
+        float t = (float)(now - m_status_t0);
+        float sa = ImMin(t / 0.25f, 1.0f) *
+                   ImClamp(1 - (t - 6) / 0.25f, 0.0f, 1.0f);
+        if (sa <= 0 && t > 6) {
+            m_status.clear();
+        } else {
+            float w = ImMin(700 * s, W - 48 * s);
+            DrawTextWrapped(dl, kFont16, (W - w) / 2, w, pb.y + 16 * s,
+                            Fade(m_status_error ? kAlert : kAccent, sa),
+                            m_status.c_str(), 2);
         }
     }
 
-    // ---- settings button
-    {
-        ImVec2 c(W - 38 * s, 38 * s);
-        float r = 20 * s;
-        float dx = mouse.x - c.x, dy = mouse.y - c.y;
-        bool hovered = interactive && dx * dx + dy * dy < r * r;
-        m_gear_hover = Approach(m_gear_hover, hovered ? 1 : 0);
-        want_hand |= hovered;
-        dl->AddCircleFilled(
-            c, r,
-            Fade(IM_COL32(255, 255, 255, 255),
-                 alpha * (0.05f + 0.09f * m_gear_hover)),
-            32);
-        ImFont *icons = g_font_mgr.m_menu_font;
-        float isz = icons->FontSize * 0.62f;
-        ImVec2 ts = icons->CalcTextSizeA(isz, FLT_MAX, 0, ICON_FA_SLIDERS);
-        dl->AddText(icons, isz,
-                    ImVec2(floorf(c.x - ts.x / 2), floorf(c.y - ts.y / 2)),
-                    Fade(IM_COL32(220, 232, 220, 255),
-                         alpha * (0.55f + 0.45f * m_gear_hover)),
-                    ICON_FA_SLIDERS);
-        if (hovered && clicked) {
-            g_scene_mgr.PushScene(g_main_menu);
+    // ---- played recently
+    if (tiles) {
+        const char *label = "PLAYED RECENTLY";
+        float spacing = 1.6f * s, lw = 0;
+        for (const char *c = label; *c; c++) {
+            lw += TextSize(kFont13, c, c + 1).x + spacing;
+        }
+        float lx = (W - lw) / 2;
+        float ly = pb.y + (48 + 36) * s +
+                   (18 * s - HomeFont(kFont13)->FontSize) / 2;
+        for (const char *c = label; *c; c++) {
+            DrawText(dl, kFont13, ImVec2(lx, ly), kDim, c, c + 1, 0.6f * s);
+            lx += TextSize(kFont13, c, c + 1).x + spacing;
+        }
+
+        float row_w = ImMin(1100 * s, W - 48 * s);
+        int per_row = ImMax(1, (int)((row_w + 24 * s) / (156 * s)));
+        float ty = pb.y + (48 + 36 + 18 + 14) * s;
+        std::string play_path;
+        for (int i = 0; i < tiles; i += per_row) {
+            int n = ImMin(tiles - i, per_row);
+            float x = (W - (n * 132 + (n - 1) * 24) * s) / 2;
+            for (int k = 0; k < n; k++, x += 156 * s) {
+                Game &g = m_games[i + k];
+                ImVec2 ta(x, ty), tb(x + 132 * s, ty + 132 * s);
+                bool hovered = interactive && !m_drag_hover &&
+                               mouse.x >= ta.x && mouse.x < tb.x &&
+                               mouse.y >= ta.y && mouse.y < tb.y;
+                want_hand |= hovered;
+                g.hover = Toward(g.hover, hovered && !g.missing ? 1 : 0, 0.12f);
+                float sc = 66 * s * (1 + 0.05f * g.hover);
+                ImVec2 tc = (ta + tb) * 0.5f;
+                float alpha = g.missing ? 0.35f : 1.0f;
+                DrawArt(dl, g, tc - ImVec2(sc, sc), tc + ImVec2(sc, sc),
+                        16 * s, 56 * s, alpha);
+                DrawTextLine(dl, kFont13, ta.x, 132 * s, tb.y + 8 * s,
+                             Fade(kText, alpha), g.title);
+                if (hovered && clicked) {
+                    if (g.missing) {
+                        ShowStatus(g.title + " isn’t where it was (" +
+                                       g.path + "). Is the drive plugged in?",
+                                   true);
+                    } else {
+                        play_path = g.path;
+                    }
+                }
+            }
+            ty += (132 + 8 + 18 + 24) * s;
+        }
+        if (!play_path.empty()) {
+            m_pending_path = play_path;
         }
     }
 
@@ -918,70 +900,37 @@ void HomeScreen::DrawHome(ImDrawList *dl, float alpha)
     }
 }
 
+// Over the home screen: ink fades in (300 ms), the game's art pops in from
+// 60 % with a back-ease (450 ms) in a soft accent glow, its name under it
 void HomeScreen::DrawLaunch(ImDrawList *dl, float t)
 {
     ImGuiIO &io = ImGui::GetIO();
     float s = g_viewport_mgr.m_scale;
     float W = io.DisplaySize.x, H = io.DisplaySize.y;
+    float la = ImClamp(t / 0.3f, 0.0f, 1.0f);
+    float pop = 0.6f + 0.4f * EaseOutBack(t / 0.45f);
 
-    float in = EaseOutCubic(t / 0.55f);
-    float out = EaseInCubic((t - (kLaunchTime - kLaunchOut)) / kLaunchOut);
-    float vis = in * (1 - out);
+    dl->AddRectFilled(ImVec2(0, 0), io.DisplaySize, Fade(kInk, la));
 
-    DrawBackground(dl, 1);
-    dl->AddRectFilled(ImVec2(0, 0), io.DisplaySize,
-                      IM_COL32(0, 0, 0, (int)(255 * (0.40f * in * (1 - out) + out))));
+    float nh = HomeFont(kFont30)->FontSize;
+    float block = (300 + 26) * s + nh;
+    ImVec2 c(W / 2, (H - block) / 2 + 150 * s);
+    float side = 300 * s * pop;
+    ImVec2 a = c - ImVec2(side / 2, side / 2), b = c + ImVec2(side / 2, side / 2);
 
-    Art *front = GetArt(m_launch.title_id, "front");
-    Art *disc = GetArt(m_launch.title_id, "disc");
-
-    float zoom = (0.88f + 0.12f * in) * (1 + 0.10f * out);
-    float ch = ImMin(H * 0.56f, 540 * s) * zoom;
-    float aspect = front ? ImClamp((float)front->w / front->h, 0.62f, 0.80f) :
-                           0.70f;
-    float cw = ch * aspect;
-
-    // The disc starts hidden behind the box and slides out to the right
-    float r = ImMin(ch * 0.33f, cw * 0.47f);
-    float disc_fade = 0;
-    if (disc) {
-        if (disc->shown_at < 0) {
-            disc->shown_at = ImGui::GetTime();
-        }
-        disc_fade = ImClamp((float)(ImGui::GetTime() - disc->shown_at) / 0.3f,
-                            0.0f, 1.0f);
+    // glow: 0 0 60 6, accent at 50 % (scaled with the pop)
+    static const float steps[] = { 0, 6, 14, 24, 36, 50, 66 };
+    static const float alphas[] = { 0.5f, 0.42f, 0.28f, 0.16f, 0.08f, 0.03f, 0 };
+    for (int k = 0; k + 1 < 7; k++) {
+        Band(dl, a, b, 26 * s * pop, steps[k] * s * pop,
+             steps[k + 1] * s * pop, Fade(kAccent, alphas[k] * la),
+             Fade(kAccent, alphas[k + 1] * la));
     }
-    float slide = disc ? EaseInOut((t - 0.55f) / 0.9f) : 0;
-    float travel = cw / 2 + r * 0.18f;
-    float cx = W / 2 - slide * (travel + r - cw / 2) / 2;
-    float cy = H * 0.44f + (1 - in) * 28 * s;
-    ImVec2 a(cx - cw / 2, cy - ch / 2), b(cx + cw / 2, cy + ch / 2);
+    DrawArt(dl, m_launch, a, b, 26 * s * pop, side * 0.6f, la);
 
-    RadialGlow(dl, ImVec2(W / 2, cy), ch * 0.95f,
-               Fade(IM_COL32(95, 225, 50, 80), vis));
-
-    if (disc) {
-        ImVec2 dc(cx + (cw / 2 - r) + slide * (travel - (cw / 2 - r)), cy);
-        Shadow(dl, dc - ImVec2(r, r), dc + ImVec2(r, r), r, 14 * s,
-               vis * disc_fade * slide);
-        DiscImage(dl, disc->tex, disc->w, disc->h, dc, r, t * t * 1.5f,
-                  vis * disc_fade);
-    }
-
-    Shadow(dl, a, b, cw * 0.035f, 22 * s, vis);
-    DrawCover(dl, m_launch, a, b, vis);
-
-    ImFont *big = g_font_mgr.m_menu_font;
-    ImFont *small = g_font_mgr.m_default_font;
-    float ty = cy + ch / 2 + 30 * s;
-    ty += TextCentered(dl, big, big->FontSize, W / 2, ty,
-                       Fade(IM_COL32(244, 248, 244, 255), vis),
-                       m_launch.title.c_str());
-    static const char *const dots[] = { "Starting", "Starting .",
-                                        "Starting . .", "Starting . . ." };
-    TextCentered(dl, small, small->FontSize, W / 2, ty + 6 * s,
-                 Fade(IM_COL32(170, 230, 120, 200), vis),
-                 dots[(int)(t * 3.2f) % 4]);
+    float w = ImMin(700 * s, W - 48 * s);
+    DrawTextWrapped(dl, kFont30, (W - w) / 2, w, (H - block) / 2 + 326 * s,
+                    Fade(kText, la), m_launch.title.c_str(), 2, 1.9f * s);
 }
 
 void HomeScreen::Draw()
@@ -1005,13 +954,16 @@ void HomeScreen::Draw()
         for (auto &kv : m_art) {
             if (!kv.second.tex) {
                 kv.second.tried = false;
+                kv.second.late = true;
             }
         }
     }
 
-    // Test aid: XBOX_TEST_PLAY=<disc image> acts as a drop 6 seconds in
-    // (the 2 seconds before it show the "release to play" look)
-    static const char *test_play = getenv("XBOX_TEST_PLAY");
+    // Test aid: KONSOLE_TEST_PLAY (or XBOX_TEST_PLAY) =<file> acts as a drop
+    // 6 seconds in (the 2 seconds before it show the "let go to play" look)
+    static const char *test_play = getenv("KONSOLE_TEST_PLAY") ?
+                                       getenv("KONSOLE_TEST_PLAY") :
+                                       getenv("XBOX_TEST_PLAY");
     if (test_play) {
         if (now > 4 && now < 6) {
             m_drag_hover = true;
@@ -1073,16 +1025,16 @@ void HomeScreen::Draw()
         if (runstate_is_running()) {
             vm_stop(RUN_STATE_PAUSED);
         }
-        DrawBackground(dl, 1);
-        DrawHome(dl, EaseOutCubic((float)(now - m_state_t0) / 0.35f));
+        DrawHome(dl);
         break;
     case State::Launching:
+        DrawHome(dl);
         DrawLaunch(dl, (float)(now - m_state_t0));
         break;
     case State::Revealing: {
-        float k = 1 - EaseInOut((float)(now - m_state_t0) / kRevealTime);
+        float k = 1 - (float)(now - m_state_t0) / kRevealTime;
         dl->AddRectFilled(ImVec2(0, 0), ImGui::GetIO().DisplaySize,
-                          IM_COL32(0, 0, 0, (int)(255 * k)));
+                          Fade(kInk, k));
         break;
     }
     case State::Hidden:

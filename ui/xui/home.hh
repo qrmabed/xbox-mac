@@ -47,20 +47,22 @@ protected:
         GLuint tex = 0;
         int w = 0, h = 0;
         bool tried = false;
+        bool late = false; // arrived while the app was open
         double shown_at = -1;
     };
 
     State m_state = State::Hidden;
     bool m_initialized = false;
     bool m_drag_hover = false;
-    bool m_entered_fullscreen = false;
-    bool m_dialog_open = false;
     double m_state_t0 = 0;
     double m_state_drag_seen = 0;
-    float m_zone_hover = 0;
     float m_drag_anim = 0;
-    float m_gear_hover = 0;
     std::string m_pending_path;
+
+    // The status line under the drop panel
+    std::string m_status;
+    bool m_status_error = false;
+    double m_status_t0 = 0;
 
     // Play log: what was played and how well it ran
     double m_perf_last = 0;
@@ -82,15 +84,15 @@ protected:
     void EnterHome();
     void FinishLaunch();
     void LogPerformance(bool playing);
+    void ShowStatus(const std::string &text, bool error);
 
     void RequestArt(uint32_t title_id);
     Art *GetArt(uint32_t title_id, const char *kind);
 
-    void DrawBackground(ImDrawList *dl, float alpha);
-    void DrawHome(ImDrawList *dl, float alpha);
+    void DrawHome(ImDrawList *dl);
     void DrawLaunch(ImDrawList *dl, float t);
-    void DrawCover(ImDrawList *dl, const Game &game, ImVec2 a, ImVec2 b,
-                   float alpha);
+    void DrawArt(ImDrawList *dl, const Game &game, ImVec2 a, ImVec2 b,
+                 float radius, float glyph, float alpha);
 };
 
 extern HomeScreen g_home;
