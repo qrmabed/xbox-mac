@@ -82,6 +82,7 @@ protected:
     void SaveLibrary();
     void Remember(const Game &game);
     void EnterHome();
+    void LogStop();  // the play log's "stop" line, once per game (home again, or quitting mid-game)
     void FinishLaunch();
     void LogPerformance(bool playing);
     void ShowStatus(const std::string &text, bool error);

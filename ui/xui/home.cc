@@ -515,12 +515,28 @@ void HomeScreen::Remember(const Game &game)
 
 // ---------------------------------------------------------------- flow
 
+static HomeScreen *s_home_for_exit;
+
+void HomeScreen::LogStop()
+{
+    if (m_game_t0 <= 0)
+        return;
+    Log("stop title=\"%s\" played_s=%d", m_launch.title.c_str(),
+        (int)(ImGui::GetTime() - m_game_t0 + 0.5));
+    m_game_t0 = 0;
+}
+
 void HomeScreen::Init()
 {
     m_initialized = true;
+    s_home_for_exit = this;
+    atexit([] {
+        if (s_home_for_exit)
+            s_home_for_exit->LogStop();
+    });
     curl_global_init(CURL_GLOBAL_DEFAULT);
     LoadLibrary();
-    Log("start version=%s commit=%.7s scale=%dx vsync=%d games=%d",
+    Log("start app=Xbox version=%s commit=%.7s scale=%dx vsync=%d games=%d",
         xemu_version, xemu_commit, nv2a_get_surface_scale_factor(),
         (int)g_config.display.window.vsync, (int)m_games.size());
 }
@@ -680,6 +696,7 @@ void HomeScreen::EnterHome()
 {
     m_state = State::Home;
     m_state_t0 = ImGui::GetTime();
+    LogStop();
     Log("home");
     for (auto &g : m_games) {
         g.missing = !FileExists(g.path);
