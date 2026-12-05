@@ -1392,6 +1392,11 @@ int main(int argc, char **argv)
     }
     atexit(xemu_settings_save);
 
+    /* Xbox app: always sync to the screen. Running un-synced only burns
+     * battery and heat on the Mac (the play log once showed ~500 screen
+     * redraws a second after vsync was switched off and saved). */
+    g_config.display.window.vsync = true;
+
 #ifdef _WIN32
     if (g_config.display.setup_nvidia_profile) {
         setup_nvidia_profile();
