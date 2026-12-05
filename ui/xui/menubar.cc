@@ -48,6 +48,9 @@ void ProcessKeyboardShortcuts(void)
         ActionEjectDisc();
     }
 
+#if !defined(__APPLE__)
+    // On the Mac these keys belong to the menu bar (ui/xemu-mac-menu.m);
+    // SDL sees them too, and doing them twice would undo a pause
     if (IsShortcutKeyPressed(ImGuiKey_O)) {
         ActionLoadDisc();
     }
@@ -63,6 +66,7 @@ void ProcessKeyboardShortcuts(void)
     if (IsShortcutKeyPressed(ImGuiKey_Q)) {
         ActionShutdown();
     }
+#endif
 
     if (ImGui::IsKeyPressed(ImGuiKey_GraveAccent)) {
         monitor_window.ToggleOpen();

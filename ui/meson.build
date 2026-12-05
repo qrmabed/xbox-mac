@@ -52,7 +52,7 @@ if host_os == 'linux'
 elif host_os == 'windows'
   xemu_ss.add(files('xemu-os-utils-windows.c'))
 elif host_os == 'darwin'
-  xemu_ss.add(files('xemu-os-utils-macos.m'))
+  xemu_ss.add(files('xemu-os-utils-macos.m', 'xemu-mac-menu.m'))
 endif
 xemu_ss.add(imgui, implot, stb_image, sdl, opengl, fa, fpng, json, fatx, tomlplusplus, genconfig)
 system_ss.add_all(xemu_ss)

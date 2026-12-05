@@ -31,6 +31,7 @@
 #include "xemu-input.h"
 #include "xemu-notifications.h"
 #include "xemu-settings.h"
+#include "xemu-korys.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -91,6 +92,95 @@ ControllerState *bound_controllers[4] = { NULL, NULL, NULL, NULL };
 const char *bound_drivers[4] = { DRIVER_DUKE, DRIVER_DUKE, DRIVER_DUKE,
                                  DRIVER_DUKE };
 int test_mode;
+
+// ---- korys kool konsoles: plug and play (common/DESIGN.md, "Controllers")
+//
+// The first controller connected is Player 1, the next Player 2, and so on.
+// The keyboard stands in as Player 1 while no controller is plugged in and
+// steps aside for the first one. A port the player chose for a controller in
+// Controller Settings is kept; automatic choices are not remembered, so the
+// first controller of the next session is Player 1 again.
+
+static bool kbd_is_stand_in; // the keyboard holds port 1 only for want of a pad
+
+static ControllerState *keyboard_state(void)
+{
+    ControllerState *iter;
+    QTAILQ_FOREACH (iter, &available_controllers, entry) {
+        if (iter->type == INPUT_DEVICE_SDL_KEYBOARD) {
+            return iter;
+        }
+    }
+    return NULL;
+}
+
+// A port a newly connected controller may take: empty, or held by the
+// stand-in keyboard
+static bool port_is_open(int port)
+{
+    ControllerState *b = bound_controllers[port];
+    return !b || (b->type == INPUT_DEVICE_SDL_KEYBOARD && kbd_is_stand_in);
+}
+
+static void keyboard_stand_in(void)
+{
+    ControllerState *kbd = keyboard_state();
+    if (kbd && kbd->bound < 0 && !bound_controllers[0]) {
+        xemu_input_bind(0, kbd, 0);
+        kbd_is_stand_in = true;
+        xemu_input_rebind_xmu(0);
+    }
+}
+
+// Rumble (common/DESIGN.md): on by default, switched for every controller at
+// once with Controls > Rumble, kept in each controller's own xemu setting.
+// Off for every controller seen so far = off for a new one too.
+static bool rumble_off_for_all(const GamepadMappings *except)
+{
+    unsigned int n = 0;
+    for (unsigned int i = 0; i < g_config.input.gamepad_mappings_count; i++) {
+        const GamepadMappings *m = &g_config.input.gamepad_mappings[i];
+        if (m == except) {
+            continue;
+        }
+        if (m->enable_rumble) {
+            return false;
+        }
+        n++;
+    }
+    return n > 0;
+}
+
+bool xemu_input_rumble_all(void)
+{
+    bool any = false;
+    ControllerState *iter;
+    QTAILQ_FOREACH (iter, &available_controllers, entry) {
+        if (iter->type == INPUT_DEVICE_SDL_GAMEPAD && iter->controller_map) {
+            if (!iter->controller_map->enable_rumble) {
+                return false;
+            }
+            any = true;
+        }
+    }
+    return any || !rumble_off_for_all(NULL);
+}
+
+void xemu_input_set_rumble_all(bool on)
+{
+    for (unsigned int i = 0; i < g_config.input.gamepad_mappings_count; i++) {
+        g_config.input.gamepad_mappings[i].enable_rumble = on;
+    }
+    if (!on) {
+        ControllerState *iter;
+        QTAILQ_FOREACH (iter, &available_controllers, entry) {
+            if (iter->type == INPUT_DEVICE_SDL_GAMEPAD && iter->sdl_gamepad) {
+                SDL_RumbleGamepad(iter->sdl_gamepad, 0, 0, 0);
+            }
+        }
+    }
+    xemu_settings_save();
+}
 
 static const char **port_index_to_settings_key_map[] = {
     &g_config.input.bindings.port1,
@@ -216,6 +306,9 @@ static void xemu_input_bindings_reload_map(ControllerState *con)
     if (!xemu_settings_load_gamepad_mapping(guid, &con->controller_map)) {
         return;
     }
+    if (rumble_off_for_all(con->controller_map)) {
+        con->controller_map->enable_rumble = false; // korys: Rumble is off
+    }
 
     // If this controller did not exist in the mapping array, the config will
     // have been reallocated. Any gamepad mapping pointers for other controllers
@@ -319,6 +412,7 @@ void xemu_input_init(void)
     }
 
     QTAILQ_INSERT_TAIL(&available_controllers, new_con, entry);
+    keyboard_stand_in();
 }
 
 int xemu_input_get_controller_default_bind_port(ControllerState *state, int start)
@@ -405,7 +499,7 @@ void xemu_input_process_sdl_events(const SDL_Event *event)
         // this dialog.
 
 
-        // Attempt to re-bind to port previously bound to
+        // Attempt to re-bind to the port the player chose for it
         int port = 0;
         bool did_bind = false;
         while (!did_bind) {
@@ -413,7 +507,7 @@ void xemu_input_process_sdl_events(const SDL_Event *event)
             if (port < 0) {
                 // No (additional) default mappings
                 break;
-            } else if (!xemu_input_get_bound(port)) {
+            } else if (port_is_open(port)) {
                 xemu_input_bind(port, new_con, 0);
                 did_bind = true;
                 break;
@@ -423,11 +517,11 @@ void xemu_input_process_sdl_events(const SDL_Event *event)
             }
         }
 
-        // Try to bind to any open port, and if so remember the binding
+        // Else the first open port (korys: not remembered, see above)
         if (!did_bind && g_config.input.auto_bind) {
             for (port = 0; port < 4; port++) {
-                if (!xemu_input_get_bound(port)) {
-                    xemu_input_bind(port, new_con, 1);
+                if (port_is_open(port)) {
+                    xemu_input_bind(port, new_con, 0);
                     did_bind = true;
                     break;
                 }
@@ -435,9 +529,7 @@ void xemu_input_process_sdl_events(const SDL_Event *event)
         }
 
         if (did_bind) {
-            char buf[128];
-            snprintf(buf, sizeof(buf), "Connected '%s' to port %d", new_con->name, port+1);
-            xemu_queue_notification(buf);
+            korys_controller_event(port + 1, new_con->name, true);
             xemu_input_rebind_xmu(port);
         }
     } else if (event->type == SDL_EVENT_GAMEPAD_REMOVED) {
@@ -452,12 +544,7 @@ void xemu_input_process_sdl_events(const SDL_Event *event)
 
                 // Disconnect
                 if (iter->bound >= 0) {
-                    // Queue a notification to inform user controller disconnected
-                    // FIXME: Probably replace with a callback registration thing,
-                    // but this works well enough for now.
-                    char buf[128];
-                    snprintf(buf, sizeof(buf), "Port %d disconnected", iter->bound+1);
-                    xemu_queue_notification(buf);
+                    korys_controller_event(iter->bound + 1, iter->name, false);
 
                     // Unbind the controller, but don't save the unbinding in
                     // case the controller is reconnected
@@ -477,6 +564,7 @@ void xemu_input_process_sdl_events(const SDL_Event *event)
                         g_free(iter->peripherals[i]);
                 }
                 free(iter);
+                keyboard_stand_in();
 
                 handled = 1;
                 break;
@@ -678,6 +766,10 @@ ControllerState *xemu_input_get_bound(int index)
 
 void xemu_input_bind(int index, ControllerState *state, int save)
 {
+    if (state && state->type == INPUT_DEVICE_SDL_KEYBOARD) {
+        kbd_is_stand_in = false; // keyboard_stand_in() sets it again
+    }
+
     // FIXME: Attempt to disable rumble when unbinding so it's not left
     // in rumble mode
 

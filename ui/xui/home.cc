@@ -29,15 +29,20 @@
 #include "scene-manager.hh"
 #include "viewport-manager.hh"
 #include "welcome.hh"
+#include "snapshot-manager.hh"
 #include "xemu-hud.h"
+#include "../xemu-input.h"
+#include "../xemu-korys.h"
 #include "../xemu-notifications.h"
 #include "../xemu-os-utils.h"
+#include "../xemu-snapshots.h"
 #include "xemu-version.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <filesystem>
+#include <mutex>
 #include <thread>
 
 #include <curl/curl.h>
@@ -70,6 +75,34 @@ enum { kFont13, kFont16, kFont30, kFont34 }; // g_font_mgr.m_home_font
 
 // Bumped by the download thread whenever new artwork lands on disk
 static std::atomic<int> s_art_generation{ 0 };
+
+// ---- the Mac menu bar (ui/xemu-mac-menu.m) talks to the UI loop through
+// these: its clicks are queued, and what it shows is copied here each frame
+static std::mutex s_menu_mu;
+static std::vector<int> s_menu_queue;  // under s_menu_mu
+static std::string s_players;          // under s_menu_mu
+static std::string s_settings_dir;     // set once, before the menu exists
+static std::atomic<bool> s_playing{ false }, s_paused{ false },
+    s_has_state{ false }, s_rumble{ true };
+
+extern "C" {
+void korys_menu_post(int action)
+{
+    std::lock_guard<std::mutex> lock(s_menu_mu);
+    s_menu_queue.push_back(action);
+}
+bool korys_menu_playing(void) { return s_playing; }
+bool korys_menu_paused(void) { return s_paused; }
+bool korys_menu_has_state(void) { return s_has_state; }
+bool korys_menu_rumble(void) { return s_rumble; }
+char *korys_menu_players(void)
+{
+    std::lock_guard<std::mutex> lock(s_menu_mu);
+    return strdup(s_players.c_str());
+}
+const char *korys_app_name(void) { return "Xbox"; }
+const char *korys_settings_dir(void) { return s_settings_dir.c_str(); }
+}
 
 // ---------------------------------------------------------------- helpers
 
@@ -526,9 +559,23 @@ void HomeScreen::LogStop()
     m_game_t0 = 0;
 }
 
+// A controller joined or left a player slot (ui/xemu-input.c)
+extern "C" void korys_controller_event(int player, const char *name,
+                                       bool connected)
+{
+    std::string n = name && name[0] ? name : "Controller";
+    Log("controller player=%d name=\"%s\" event=%s", player, n.c_str(),
+        connected ? "connected" : "disconnected");
+    g_home.ShowStatus(connected ? string_format("Player %d: %s", player,
+                                                n.c_str()) :
+                                  n + " disconnected",
+                      false);
+}
+
 void HomeScreen::Init()
 {
     m_initialized = true;
+    s_settings_dir = xemu_settings_get_base_path();
     s_home_for_exit = this;
     atexit([] {
         if (s_home_for_exit)
@@ -536,9 +583,14 @@ void HomeScreen::Init()
     });
     curl_global_init(CURL_GLOBAL_DEFAULT);
     LoadLibrary();
-    Log("start app=Xbox version=%s commit=%.7s scale=%dx vsync=%d games=%d",
+    Log("start app=Xbox version=%s commit=%.7s scale=%dx vsync=%d games=%d "
+        "rumble=%d",
         xemu_version, xemu_commit, nv2a_get_surface_scale_factor(),
-        (int)g_config.display.window.vsync, (int)m_games.size());
+        (int)g_config.display.window.vsync, (int)m_games.size(),
+        (int)xemu_input_rumble_all());
+#ifdef __APPLE__
+    xemu_mac_menu_install();
+#endif
 }
 
 // Every 10 seconds of play: how fast the game is drawing and how hot the
@@ -585,6 +637,7 @@ void HomeScreen::HandleEvent(const SDL_Event *event)
     case SDL_EVENT_DROP_FILE:
         if (event->drop.data && m_pending_path.empty()) {
             m_pending_path = event->drop.data;
+            m_drop_pos = ImVec2(event->drop.x, event->drop.y);
         }
         m_drag_hover = false;
         break;
@@ -683,6 +736,7 @@ void HomeScreen::FinishLaunch()
 
     std::string title = std::string(kAppName) + " - " + m_launch.title;
     SDL_SetWindowTitle(xemu_get_window(), title.c_str());
+    s_has_state = HasState(StateName());
     if (!runstate_is_running()) {
         vm_start();
     }
@@ -833,14 +887,7 @@ void HomeScreen::DrawHome(ImDrawList *dl)
     DrawTextLine(dl, kFont16, a.x + 24 * s, b.x - a.x - 48 * s, y, kDim, hint);
 
     if (over_panel && clicked) {
-        static const SDL_DialogFileFilter filters[] = {
-            { "Xbox games (*.iso, *.xiso)", "iso;xiso" },
-        };
-        const char *dir = g_config.general.games_dir;
-        ShowOpenFileDialog(filters, 1, dir && dir[0] ? dir : nullptr,
-                           [](const char *path) {
-                               g_home.m_pending_path = path;
-                           });
+        PickFile();
     }
 
     // ---- the status line: fades in (250 ms), and out again after 6 s
@@ -877,6 +924,9 @@ void HomeScreen::DrawHome(ImDrawList *dl)
         int per_row = ImMax(1, (int)((row_w + 24 * s) / (156 * s)));
         float ty = pb.y + (48 + 36 + 18 + 14) * s;
         std::string play_path;
+        bool right_clicked =
+            interactive && ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+        m_tile_rects.clear();
         for (int i = 0; i < tiles; i += per_row) {
             int n = ImMin(tiles - i, per_row);
             float x = (W - (n * 132 + (n - 1) * 24) * s) / 2;
@@ -886,6 +936,13 @@ void HomeScreen::DrawHome(ImDrawList *dl)
                 bool hovered = interactive && !m_drag_hover &&
                                mouse.x >= ta.x && mouse.x < tb.x &&
                                mouse.y >= ta.y && mouse.y < tb.y;
+                m_tile_rects.push_back(
+                    { ImVec4(ta.x, ta.y, tb.x, tb.y), g.path });
+                if (hovered && right_clicked) {
+                    m_menu_path = g.path;
+                    m_right_click_frame = ImGui::GetFrameCount();
+                    ImGui::OpenPopup("##korys-tile-menu");
+                }
                 want_hand |= hovered;
                 g.hover = Toward(g.hover, hovered && !g.missing ? 1 : 0, 0.12f);
                 float sc = 66 * s * (1 + 0.05f * g.hover);
@@ -912,8 +969,240 @@ void HomeScreen::DrawHome(ImDrawList *dl)
         }
     }
 
+    if (!tiles) {
+        m_tile_rects.clear();
+    }
+
     if (want_hand) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    }
+}
+
+// Right-click a tile: a menu like the Mac's own (dark, rounded, the item
+// lit in the system blue under the pointer). Xbox games take no mods, so
+// it holds only "Remove from Played Recently" (common/DESIGN.md, "Mods").
+void HomeScreen::DrawTileMenu()
+{
+    float s = g_viewport_mgr.m_scale;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8 * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(5 * s, 5 * s));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, IM_COL32(0x2A, 0x2A, 0x2D, 0xF7));
+    ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0xFF, 0xFF, 0xFF, 0x24));
+    m_menu_open = ImGui::BeginPopup("##korys-tile-menu",
+                                    ImGuiWindowFlags_NoMove |
+                                        ImGuiWindowFlags_NoSavedSettings);
+    if (m_menu_open && m_state != State::Home) {
+        ImGui::CloseCurrentPopup(); // the game is starting
+        ImGui::EndPopup();
+    } else if (m_menu_open) {
+        static const char *items[] = { "Remove from Played Recently" };
+        float pad = 10 * s, h = 22 * s, w = 0;
+        for (const char *item : items) {
+            w = ImMax(w, TextSize(kFont13, item).x + 2 * pad);
+        }
+        w = ImMax(w, 180 * s);
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+        for (size_t i = 0; i < IM_ARRAYSIZE(items); i++) {
+            ImVec2 p = ImGui::GetCursorScreenPos();
+            ImGui::PushID((int)i);
+            bool pressed = ImGui::InvisibleButton("item", ImVec2(w, h));
+            bool hot = ImGui::IsItemHovered();
+            ImGui::PopID();
+            if (hot) {
+                dl->AddRectFilled(p, p + ImVec2(w, h),
+                                  IM_COL32(0x1F, 0x64, 0xD8, 0xFF), 5 * s);
+            }
+            float th = HomeFont(kFont13)->FontSize;
+            DrawText(dl, kFont13, p + ImVec2(pad, (h - th) / 2), kText,
+                     items[i]);
+            if (pressed) {
+                Forget(m_menu_path);
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(4);
+}
+
+void HomeScreen::Forget(const std::string &path)
+{
+    for (auto it = m_games.begin(); it != m_games.end(); ++it) {
+        if (it->path == path) {
+            Log("forget title=\"%s\"", it->title.c_str());
+            m_games.erase(it);
+            SaveLibrary();
+            return;
+        }
+    }
+}
+
+bool HomeScreen::OwnsRightClick()
+{
+    return m_right_click_frame == ImGui::GetFrameCount() || m_menu_open;
+}
+
+void HomeScreen::PickFile()
+{
+    static const SDL_DialogFileFilter filters[] = {
+        { "Xbox games (*.iso, *.xiso)", "iso;xiso" },
+    };
+    const char *dir = g_config.general.games_dir;
+    ShowOpenFileDialog(filters, 1, dir && dir[0] ? dir : nullptr,
+                       [](const char *path) { g_home.m_pending_path = path; });
+}
+
+// Folders and archives are mods (or a game still packed up): Xbox games
+// take none (common/DESIGN.md, "Mods")
+bool HomeScreen::RejectMod(const std::string &path)
+{
+    std::filesystem::path p(path);
+    std::string ext = p.extension().string();
+    for (auto &c : ext) {
+        c = g_ascii_tolower(c);
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_directory(p, ec) && ext != ".zip" &&
+        ext != ".7z" && ext != ".rar") {
+        return false;
+    }
+    std::string game;
+    for (const auto &t : m_tile_rects) {
+        if (m_drop_pos.x >= t.first.x && m_drop_pos.x < t.first.z &&
+            m_drop_pos.y >= t.first.y && m_drop_pos.y < t.first.w) {
+            for (const auto &g : m_games) {
+                if (g.path == t.second) {
+                    game = g.title;
+                }
+            }
+        }
+    }
+    std::string msg = std::string(kAppName) + " games don't take mods.";
+    Log("mod file=\"%s\" game=\"%s\"", p.filename().string().c_str(),
+        game.c_str());
+    Log("mod result=\"%s\"", msg.c_str());
+    ShowStatus(msg, true);
+    return true;
+}
+
+// ---- the Game menu (common/DESIGN.md, "Menus")
+
+bool HomeScreen::Playing()
+{
+    const char *dvd = g_config.sys.files.dvd_path;
+    return dvd && dvd[0] &&
+           (m_state == State::Hidden || m_state == State::Revealing) &&
+           !first_boot_window.is_open;
+}
+
+// Save State / Load State: one xemu snapshot per game, "Quick Save - ‹game›"
+std::string HomeScreen::StateName()
+{
+    const char *dvd = g_config.sys.files.dvd_path;
+    std::string title = m_launch.title;
+    if (title.empty() || !dvd || m_launch.path != dvd) {
+        title = dvd ? std::filesystem::path(dvd).stem().string() : "";
+    }
+    return "Quick Save - " + title;
+}
+
+bool HomeScreen::HasState(const std::string &name)
+{
+    QEMUSnapshotInfo *info = nullptr;
+    Error *err = NULL;
+    int n = xemu_snapshots_list(&info, NULL, &err);
+    if (err) {
+        error_free(err);
+        return false;
+    }
+    for (int i = 0; i < n; i++) {
+        if (name == info[i].name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void HomeScreen::SaveState()
+{
+    std::string name = StateName();
+    Error *err = NULL;
+    xemu_snapshots_save(name.c_str(), &err);
+    if (err) {
+        Log("state save failed name=\"%s\": %s", name.c_str(),
+            error_get_pretty(err));
+        xemu_queue_error_message(error_get_pretty(err));
+        error_free(err);
+        return;
+    }
+    s_has_state = true;
+    Log("state saved name=\"%s\"", name.c_str());
+}
+
+void HomeScreen::LoadState()
+{
+    std::string name = StateName();
+    if (!HasState(name)) {
+        s_has_state = false;
+        return;
+    }
+    Log("state loaded name=\"%s\"", name.c_str());
+    ActionLoadSnapshotChecked(name.c_str());
+}
+
+void HomeScreen::DoMenuAction(int action)
+{
+    bool playing = Playing();
+    switch (action) {
+    case KORYS_MENU_SETTINGS:
+        g_main_menu.ShowSettings();
+        break;
+    case KORYS_MENU_CONTROLLER_SETTINGS:
+        g_main_menu.SetNextViewIndexWithFocus(1); // Input
+        break;
+    case KORYS_MENU_OPEN_GAME:
+        PickFile();
+        break;
+    case KORYS_MENU_PAUSE:
+        if (playing) {
+            ActionTogglePause();
+        }
+        break;
+    case KORYS_MENU_RESTART:
+        if (playing) {
+            Log("restart title=\"%s\"", m_launch.title.c_str());
+            ActionReset();
+        }
+        break;
+    case KORYS_MENU_SAVE_STATE:
+        if (playing) {
+            SaveState();
+        }
+        break;
+    case KORYS_MENU_LOAD_STATE:
+        if (playing) {
+            LoadState();
+        }
+        break;
+    case KORYS_MENU_HOME:
+        if (playing) {
+            ActionEjectDisc();
+        }
+        break;
+    case KORYS_MENU_RUMBLE: {
+        bool on = !xemu_input_rumble_all();
+        xemu_input_set_rumble_all(on);
+        Log("rumble on=%d", (int)on);
+        break;
+    }
+    case KORYS_MENU_FULL_SCREEN:
+        xemu_toggle_fullscreen();
+        break;
+    default:
+        break;
     }
 }
 
@@ -957,8 +1246,38 @@ void HomeScreen::Draw()
     }
 
     double now = ImGui::GetTime();
+
+    // The Mac menu bar's clicks, done here in xemu's own loop
+    std::vector<int> actions;
+    {
+        std::lock_guard<std::mutex> lock(s_menu_mu);
+        actions.swap(s_menu_queue);
+    }
+    for (int a : actions) {
+        DoMenuAction(a);
+    }
+
     const char *dvd = g_config.sys.files.dvd_path;
     bool disc_in = dvd && dvd[0];
+
+    // ... and what it shows: the Game menu's state, the players
+    s_playing = Playing();
+    s_paused = !runstate_is_running();
+    s_rumble = xemu_input_rumble_all();
+    std::string players;
+    for (int i = 0; i < 4; i++) {
+        ControllerState *c = bound_controllers[i];
+        if (c && c->type == INPUT_DEVICE_SDL_GAMEPAD) {
+            players += string_format("Player %d: %s\n", i + 1,
+                                     c->name ? c->name : "Controller");
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(s_menu_mu);
+        if (players != s_players) {
+            s_players.swap(players);
+        }
+    }
 
     // A drag that left the window without dropping never says goodbye
     if (m_drag_hover && now - m_state_drag_seen > 1.5) {
@@ -992,6 +1311,61 @@ void HomeScreen::Draw()
         }
     }
 
+    // Test aid: KONSOLE_TEST_MOD=<path>|<tile index> drops a file on that
+    // tile (-1: on the panel) 6 seconds in
+    static const char *test_mod = getenv("KONSOLE_TEST_MOD");
+    if (test_mod && now >= 6) {
+        std::string spec = test_mod;
+        test_mod = nullptr;
+        size_t bar = spec.rfind('|');
+        int tile = bar == std::string::npos ? -1 : atoi(spec.c_str() + bar + 1);
+        m_pending_path = spec.substr(0, bar);
+        m_drop_pos = ImVec2(-1, -1);
+        if (tile >= 0 && tile < (int)m_tile_rects.size()) {
+            const ImVec4 &r = m_tile_rects[tile].first;
+            m_drop_pos = ImVec2((r.x + r.z) / 2, (r.y + r.w) / 2);
+        }
+    }
+
+    // Test aid: XBOX_TEST_PAD=<from>:<to> plugs a pretend controller in
+    // (SDL's virtual gamepad) for those seconds
+    static const char *test_pad = getenv("XBOX_TEST_PAD");
+    static SDL_JoystickID test_pad_id = 0;
+    if (test_pad) {
+        float from = atof(test_pad), to = 1e9f;
+        if (strchr(test_pad, ':')) {
+            to = atof(strchr(test_pad, ':') + 1);
+        }
+        if (!test_pad_id && now >= from && now < to) {
+            SDL_VirtualJoystickDesc desc;
+            SDL_INIT_INTERFACE(&desc);
+            desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+            desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+            desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+            desc.name = "Test Pad";
+            test_pad_id = SDL_AttachVirtualJoystick(&desc);
+        } else if (test_pad_id && now >= to) {
+            SDL_DetachVirtualJoystick(test_pad_id);
+            test_pad = nullptr;
+        }
+    }
+
+    // Test aid: XBOX_TEST_MENU=<s>:<action>,... clicks the Mac menu bar's
+    // items (enum KorysMenuAction) at those seconds
+    static std::string test_menu =
+        getenv("XBOX_TEST_MENU") ? getenv("XBOX_TEST_MENU") : "";
+    if (!test_menu.empty() && now >= atof(test_menu.c_str())) {
+        size_t colon = test_menu.find(':');
+        korys_menu_post(atoi(test_menu.c_str() + colon + 1));
+        size_t comma = test_menu.find(',');
+        test_menu = comma == std::string::npos ? "" : test_menu.substr(comma + 1);
+        char *lines = korys_menu_players();
+        Log("test menu players=\"%s\" playing=%d paused=%d state=%d rumble=%d",
+            lines, (int)s_playing, (int)s_paused, (int)s_has_state,
+            (int)s_rumble);
+        free(lines);
+    }
+
     // Test aid: XBOX_TEST_EJECT=<seconds> takes the disc out at that time
     static const char *test_eject = getenv("XBOX_TEST_EJECT");
     if (test_eject && now >= atof(test_eject)) {
@@ -1002,7 +1376,10 @@ void HomeScreen::Draw()
     if (!m_pending_path.empty()) {
         std::string path;
         path.swap(m_pending_path);
-        Play(path.c_str());
+        if (!RejectMod(path)) {
+            Play(path.c_str());
+        }
+        m_drop_pos = ImVec2(-1, -1);
     }
 
     switch (m_state) {
@@ -1057,4 +1434,5 @@ void HomeScreen::Draw()
     case State::Hidden:
         break;
     }
+    DrawTileMenu();
 }

@@ -30,6 +30,15 @@ public:
 
     void Draw();
 
+    // A tile was right-clicked this frame (xemu's own popup menu stays shut)
+    bool OwnsRightClick();
+
+    // The line under the drop panel (accent, or alert for errors)
+    void ShowStatus(const std::string &text, bool error);
+
+    // The Mac's file picker, for Xbox games (click on the panel, File > Open)
+    void PickFile();
+
 protected:
     enum class State { Hidden, Home, Launching, Revealing };
 
@@ -71,6 +80,15 @@ protected:
     unsigned int m_fps_sum = 0, m_fps_n = 0, m_fps_min = 0, m_fps_max = 0;
     int m_ui_frames = 0;
 
+    // Where the last file was dropped (window coordinates)
+    ImVec2 m_drop_pos = ImVec2(-1, -1);
+
+    // PLAYED RECENTLY as last drawn, and the tile whose menu is open
+    std::vector<std::pair<ImVec4, std::string>> m_tile_rects; // rect, path
+    std::string m_menu_path;
+    int m_right_click_frame = -1;
+    bool m_menu_open = false;
+
     Game m_launch;
     std::vector<Game> m_games;
     std::map<std::string, Art> m_art;
@@ -85,7 +103,15 @@ protected:
     void LogStop();  // the play log's "stop" line, once per game (home again, or quitting mid-game)
     void FinishLaunch();
     void LogPerformance(bool playing);
-    void ShowStatus(const std::string &text, bool error);
+    bool Playing();
+    void DoMenuAction(int action);
+    std::string StateName();
+    bool HasState(const std::string &name);
+    void SaveState();
+    void LoadState();
+    bool RejectMod(const std::string &path);
+    void Forget(const std::string &path);
+    void DrawTileMenu();
 
     void RequestArt(uint32_t title_id);
     Art *GetArt(uint32_t title_id, const char *kind);

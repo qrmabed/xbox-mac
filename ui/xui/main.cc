@@ -296,7 +296,8 @@ void xemu_hud_update(void)
             g_scene_mgr.PushScene(g_popup_menu);
         } else if (menu_button ||
                    (ImGui::IsMouseClicked(ImGuiMouseButton_Right) &&
-                    !ImGui::IsAnyItemFocused() && !ImGui::IsAnyItemHovered())) {
+                    !ImGui::IsAnyItemFocused() && !ImGui::IsAnyItemHovered() &&
+                    !g_home.OwnsRightClick())) {
             g_scene_mgr.PushScene(g_popup_menu);
         } else if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
                    !g_home.IsHome()) {
