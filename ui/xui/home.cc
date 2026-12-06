@@ -550,6 +550,10 @@ void HomeScreen::Remember(const Game &game)
 
 static HomeScreen *s_home_for_exit;
 static bool s_from_launcher; // started by jungleLauncher with KONSOLE_PLAY
+// While this is on the home screen stays plain dark: the launcher's customer
+// sees the launch picture and the game, never this app's own home. A message
+// about a game that will not open brings the home back.
+static bool s_bare;
 
 void HomeScreen::LogStop()
 {
@@ -701,6 +705,9 @@ void HomeScreen::ShowStatus(const std::string &text, bool error)
     m_status = text;
     m_status_error = error;
     m_status_t0 = ImGui::GetTime();
+    if (error && !text.empty()) {
+        s_bare = false; // show the home, so the message has its place
+    }
 }
 
 void HomeScreen::FinishLaunch()
@@ -1309,6 +1316,7 @@ void HomeScreen::Draw()
     if (play_now && *play_now) {
         m_pending_path = play_now;
         s_from_launcher = true;
+        s_bare = true;
         Log("from launcher");
     }
     play_now = nullptr;
@@ -1440,7 +1448,11 @@ void HomeScreen::Draw()
         if (runstate_is_running()) {
             vm_stop(RUN_STATE_PAUSED);
         }
-        DrawHome(dl);
+        if (s_bare) {
+            dl->AddRectFilled(ImVec2(0, 0), ImGui::GetIO().DisplaySize, kInk);
+        } else {
+            DrawHome(dl);
+        }
         break;
     case State::Launching:
         DrawHome(dl);
