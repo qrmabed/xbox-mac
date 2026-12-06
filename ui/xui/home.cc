@@ -549,6 +549,7 @@ void HomeScreen::Remember(const Game &game)
 // ---------------------------------------------------------------- flow
 
 static HomeScreen *s_home_for_exit;
+static bool s_from_launcher; // started by jungleLauncher with KONSOLE_PLAY
 
 void HomeScreen::LogStop()
 {
@@ -751,6 +752,12 @@ void HomeScreen::EnterHome()
     m_state = State::Home;
     m_state_t0 = ImGui::GetTime();
     LogStop();
+    if (s_from_launcher) {
+        // the game came from the launcher: putting it away closes the app
+        Log("back to launcher");
+        qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
+        return;
+    }
     Log("home");
     for (auto &g : m_games) {
         g.missing = !FileExists(g.path);
@@ -1295,11 +1302,25 @@ void HomeScreen::Draw()
         }
     }
 
+    // The launcher's entrance: KONSOLE_PLAY=<file> opens that game at once,
+    // and the app closes when the game is put away (see EnterHome), so the
+    // launcher gets the screen back. It wins over the test aid below.
+    static const char *play_now = getenv("KONSOLE_PLAY");
+    if (play_now && *play_now) {
+        m_pending_path = play_now;
+        s_from_launcher = true;
+        Log("from launcher");
+    }
+    play_now = nullptr;
+
     // Test aid: KONSOLE_TEST_PLAY (or XBOX_TEST_PLAY) =<file> acts as a drop
     // 6 seconds in (the 2 seconds before it show the "let go to play" look)
     static const char *test_play = getenv("KONSOLE_TEST_PLAY") ?
                                        getenv("KONSOLE_TEST_PLAY") :
                                        getenv("XBOX_TEST_PLAY");
+    if (s_from_launcher) {
+        test_play = nullptr;
+    }
     if (test_play) {
         if (now > 4 && now < 6) {
             m_drag_hover = true;
