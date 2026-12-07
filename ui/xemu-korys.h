@@ -66,7 +66,11 @@ void xemu_mac_hide_bars(void);
 /* The strip at the top of a MacBook's screen that the camera notch cuts
  * into, in points (0 on a screen without one). */
 int xemu_mac_top_strip(void);
+/* True while the controller's two small middle buttons (View + Menu) are
+ * both held: a second of that puts the game away (ui/xui/home.cc). */
+bool xemu_mac_combo_held(void);
 #else
+static inline bool xemu_mac_combo_held(void) { return false; }
 static inline void xemu_mac_hide_bars(void) {}
 static inline int xemu_mac_top_strip(void) { return 0; }
 #endif

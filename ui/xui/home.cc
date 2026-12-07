@@ -1444,6 +1444,30 @@ void HomeScreen::Draw()
     LogPerformance(disc_in && (m_state == State::Hidden ||
                                m_state == State::Revealing));
 
+    // Leaving a game with the controller: the two small middle buttons held
+    // for a second do what "Back to Home" in the Game menu does
+    {
+        static double held_since = -1; // -2 = done, waiting for let-go
+        // Test aid: KONSOLE_TEST_COMBO=<from>:<for> (seconds) holds them
+        static const std::string test =
+            getenv("KONSOLE_TEST_COMBO") ? getenv("KONSOLE_TEST_COMBO") : "";
+        bool held = xemu_mac_combo_held();
+        double from = 0, len = 0;
+        if (!test.empty() &&
+            sscanf(test.c_str(), "%lf:%lf", &from, &len) == 2) {
+            held = now >= from && now < from + len;
+        }
+        if (!(disc_in && m_state == State::Hidden) || !held) {
+            held_since = -1;
+        } else if (held_since == -1) {
+            held_since = now;
+        } else if (held_since >= 0 && now - held_since >= 1.0) {
+            held_since = -2;
+            Log("leave by=controller");
+            korys_menu_post(KORYS_MENU_HOME);
+        }
+    }
+
     ImDrawList *dl = ImGui::GetBackgroundDrawList();
     switch (m_state) {
     case State::Home:
