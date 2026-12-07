@@ -45,6 +45,7 @@
 #include "system/system.h"
 #include "xui/xemu-hud.h"
 #include "xemu-input.h"
+#include "xemu-korys.h"
 #include "xemu-settings.h"
 #include "xemu-snapshots.h"
 #include "xemu-version.h"
@@ -117,6 +118,13 @@ static int guest_x, guest_y;
 static SDL_Cursor *guest_sprite;
 static Notifier mouse_mode_notifier;
 static SDL_Window *m_window;
+static bool m_cover; /* korys: no frame, the whole screen (opened by jungleLauncher) */
+
+bool xemu_from_launcher(void)
+{
+    const char *play = getenv("KONSOLE_PLAY");
+    return play && *play;
+}
 static SDL_GLContext m_context;
 static QemuSemaphore display_init_sem;
 static QemuSemaphore display_shutdown_sem;
@@ -324,6 +332,9 @@ static void set_full_screen(struct xemu_console *scon, bool set)
 
 static void toggle_full_screen(struct xemu_console *scon)
 {
+    if (m_cover) {
+        return; // from the launcher the window covers the screen already
+    }
     set_full_screen(scon, !gui_fullscreen);
 }
 
@@ -1073,6 +1084,20 @@ static void display_very_early_init(DisplayOptions *o)
 
     SDL_WindowFlags window_flags = (SDL_WindowFlags)(SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
 
+    // korys: opened by jungleLauncher (KONSOLE_PLAY) the app has to look like a part of it: the window has no
+    // frame and covers the whole screen from the start, on the same desktop as the launcher's own black window.
+    // Never the Mac's "full screen", which slides over to another desktop.
+    SDL_Rect cover_rect = { 0, 0, 0, 0 };
+    if (xemu_from_launcher() &&
+        SDL_GetDisplayBounds(SDL_GetPrimaryDisplay(), &cover_rect) &&
+        cover_rect.w > 0 && cover_rect.h > 0) {
+        window_flags = (SDL_WindowFlags)(SDL_WINDOW_OPENGL | SDL_WINDOW_BORDERLESS | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        window_width = cover_rect.w;
+        window_height = cover_rect.h;
+        m_cover = true;
+        xemu_mac_hide_bars();
+    }
+
     // Create main window
     m_window = SDL_CreateWindow(
         title, window_width, window_height,
@@ -1084,9 +1109,14 @@ static void display_very_early_init(DisplayOptions *o)
     }
     g_free(title);
     SDL_SetWindowMinimumSize(m_window, min_window_width, min_window_height);
+    if (m_cover) {
+        SDL_SetWindowPosition(m_window, cover_rect.x, cover_rect.y);
+        SDL_SetWindowSize(m_window, cover_rect.w, cover_rect.h);
+        fprintf(stderr, "[xbox] cover screen=%dx%d\n", cover_rect.w, cover_rect.h);
+    }
 
     const SDL_DisplayMode *disp_mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(m_window));
-    if (disp_mode && (disp_mode->w < window_width || disp_mode->h < window_height)) {
+    if (!m_cover && disp_mode && (disp_mode->w < window_width || disp_mode->h < window_height)) {
         // Too big for this screen: open at 1280 x 720 (or the smallest size), centred
         bool fits = disp_mode->w >= 1280 && disp_mode->h >= 720;
         SDL_SetWindowSize(m_window, fits ? 1280 : min_window_width,
@@ -1170,6 +1200,9 @@ static void display_init(DisplayState *ds, DisplayOptions *o)
 
     gui_fullscreen = o->has_full_screen && o->full_screen;
     gui_fullscreen |= g_config.display.window.fullscreen_on_startup;
+    if (m_cover) {
+        gui_fullscreen = false; // the window covers the screen already
+    }
 
     num_outputs = 1;
     scon_list = g_new0(struct xemu_console, num_outputs);

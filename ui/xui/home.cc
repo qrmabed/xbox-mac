@@ -59,6 +59,8 @@ static constexpr char kArtBaseUrl[] =
 
 // ---- the look: common/DESIGN.md (Xbox row) and common/qt-home/KonsoleHome.cpp
 static const ImU32 kInk = IM_COL32(0x09, 0x0E, 0x0A, 255);
+// the black jungleLauncher leaves on the screen when it hands a game over
+static const ImU32 kLauncherBlack = IM_COL32(3, 4, 4, 255);
 static const ImU32 kPanel = IM_COL32(0x12, 0x1A, 0x13, 255);
 static const ImU32 kAccent = IM_COL32(0x96, 0xEB, 0x32, 255);
 static const ImU32 kAccent2 = IM_COL32(0x4F, 0xA8, 0x2A, 255);
@@ -759,8 +761,9 @@ void HomeScreen::EnterHome()
     m_state = State::Home;
     m_state_t0 = ImGui::GetTime();
     LogStop();
-    if (s_from_launcher) {
+    if (s_from_launcher && !(m_status_error && !m_status.empty())) {
         // the game came from the launcher: putting it away closes the app
+        // (a game that would not open shows its message first: see Draw)
         Log("back to launcher");
         qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
         return;
@@ -1449,19 +1452,35 @@ void HomeScreen::Draw()
             vm_stop(RUN_STATE_PAUSED);
         }
         if (s_bare) {
-            dl->AddRectFilled(ImVec2(0, 0), ImGui::GetIO().DisplaySize, kInk);
+            dl->AddRectFilled(ImVec2(0, 0), ImGui::GetIO().DisplaySize,
+                              kLauncherBlack);
         } else {
             DrawHome(dl);
+            static bool gave_back;
+            if (s_from_launcher && !gave_back && now - m_status_t0 > 6.0) {
+                // the game would not open, and the message has been up long
+                // enough to read: the launcher gets the screen back
+                gave_back = true;
+                Log("back to launcher");
+                qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
+            }
         }
         break;
     case State::Launching:
-        DrawHome(dl);
-        DrawLaunch(dl, (float)(now - m_state_t0));
+        if (s_bare) {
+            // the launcher has shown the game being served: no second
+            // picture of it, only the black it left on the screen
+            dl->AddRectFilled(ImVec2(0, 0), ImGui::GetIO().DisplaySize,
+                              kLauncherBlack);
+        } else {
+            DrawHome(dl);
+            DrawLaunch(dl, (float)(now - m_state_t0));
+        }
         break;
     case State::Revealing: {
         float k = 1 - (float)(now - m_state_t0) / kRevealTime;
         dl->AddRectFilled(ImVec2(0, 0), ImGui::GetIO().DisplaySize,
-                          Fade(kInk, k));
+                          Fade(s_from_launcher ? kLauncherBlack : kInk, k));
         break;
     }
     case State::Hidden:

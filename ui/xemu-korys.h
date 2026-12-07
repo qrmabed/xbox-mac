@@ -51,10 +51,20 @@ void korys_controller_event(int player, const char *name, bool connected);
 bool xemu_input_rumble_all(void);
 void xemu_input_set_rumble_all(bool on);
 
+/* Implemented in ui/xemu.c: true when jungleLauncher opened the app with a
+ * game (KONSOLE_PLAY). The window then has no frame and covers the whole
+ * screen, and the Mac's own full screen is never used. */
+bool xemu_from_launcher(void);
+
 #ifdef __APPLE__
 /* Implemented in ui/xemu-mac-menu.m: the family's menu bar at the top of
  * the screen, in place of SDL's. Call on the main thread. */
 void xemu_mac_menu_install(void);
+/* The Dock and the menu bar stay away until the mouse goes to the edge of
+ * the screen (for the window that covers the screen). */
+void xemu_mac_hide_bars(void);
+#else
+static inline void xemu_mac_hide_bars(void) {}
 #endif
 
 #ifdef __cplusplus

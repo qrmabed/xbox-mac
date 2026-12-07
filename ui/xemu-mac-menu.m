@@ -112,6 +112,13 @@ static NSMenuItem *Add(NSMenu *menu, NSString *title, SEL action, id target,
 
 @end
 
+void xemu_mac_hide_bars(void)
+{
+    [[NSApplication sharedApplication]
+        setPresentationOptions:NSApplicationPresentationAutoHideDock |
+                               NSApplicationPresentationAutoHideMenuBar];
+}
+
 static KorysMenu *s_target;
 
 void xemu_mac_menu_install(void)
