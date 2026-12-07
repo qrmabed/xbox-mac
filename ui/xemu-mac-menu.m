@@ -119,6 +119,18 @@ void xemu_mac_hide_bars(void)
                                NSApplicationPresentationAutoHideMenuBar];
 }
 
+int xemu_mac_top_strip(void)
+{
+    NSScreen *screen = [[NSScreen screens] firstObject];
+    if (screen && [screen respondsToSelector:@selector(safeAreaInsets)]) {
+        CGFloat top = screen.safeAreaInsets.top;
+        if (top > 0.5 && top < 100) {
+            return (int)(top + 0.5);
+        }
+    }
+    return 0;
+}
+
 static KorysMenu *s_target;
 
 void xemu_mac_menu_install(void)

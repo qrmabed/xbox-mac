@@ -63,8 +63,12 @@ void xemu_mac_menu_install(void);
 /* The Dock and the menu bar stay away until the mouse goes to the edge of
  * the screen (for the window that covers the screen). */
 void xemu_mac_hide_bars(void);
+/* The strip at the top of a MacBook's screen that the camera notch cuts
+ * into, in points (0 on a screen without one). */
+int xemu_mac_top_strip(void);
 #else
 static inline void xemu_mac_hide_bars(void) {}
+static inline int xemu_mac_top_strip(void) { return 0; }
 #endif
 
 #ifdef __cplusplus

@@ -1092,6 +1092,16 @@ static void display_very_early_init(DisplayOptions *o)
         SDL_GetDisplayBounds(SDL_GetPrimaryDisplay(), &cover_rect) &&
         cover_rect.w > 0 && cover_rect.h > 0) {
         window_flags = (SDL_WindowFlags)(SDL_WINDOW_OPENGL | SDL_WINDOW_BORDERLESS | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        /* a game's picture must not go under a MacBook's camera notch: the
+         * window starts below that strip, where the launcher's own black
+         * window shows (KONSOLE_TEST_STRIP stands in for it in tests) */
+        int strip = xemu_mac_top_strip();
+        const char *test_strip = getenv("KONSOLE_TEST_STRIP");
+        if (test_strip && atoi(test_strip) > 0 && atoi(test_strip) < 200) {
+            strip = atoi(test_strip);
+        }
+        cover_rect.y += strip;
+        cover_rect.h -= strip;
         window_width = cover_rect.w;
         window_height = cover_rect.h;
         m_cover = true;
@@ -1112,7 +1122,8 @@ static void display_very_early_init(DisplayOptions *o)
     if (m_cover) {
         SDL_SetWindowPosition(m_window, cover_rect.x, cover_rect.y);
         SDL_SetWindowSize(m_window, cover_rect.w, cover_rect.h);
-        fprintf(stderr, "[xbox] cover screen=%dx%d\n", cover_rect.w, cover_rect.h);
+        fprintf(stderr, "[xbox] cover screen=%dx%d top=%d\n", cover_rect.w,
+                cover_rect.h, cover_rect.y);
     }
 
     const SDL_DisplayMode *disp_mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(m_window));
